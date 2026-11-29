@@ -14,8 +14,9 @@ log = logging.getLogger(__name__)
 # Standard sports card ≈ 2.5" × 3.5" (portrait width/height).
 _CARD_ASPECT = 2.5 / 3.5  # ≈ 0.714
 _ASPECT_TOL = 0.22
-# Bottom strip bright low-sat ink → seller logo like 「拔脚怒射」.
-_WATERMARK_WHITE_RATIO_MAX = 0.12
+# Bottom strip: white ink on dark mat → seller logo like 「拔脚怒射」.
+# (Pure white card panels, e.g. Impeccable签名区, must not trip this.)
+_WATERMARK_MAT_SCORE_MAX = 0.18
 
 
 class CardCropError(RuntimeError):
@@ -81,40 +82,49 @@ def _aspect_score(width: float, height: float) -> float:
 
 
 def _normalize_card_orientation(crop: np.ndarray) -> np.ndarray:
-    """Portrait cards photographed on their side → rotate to portrait."""
+    """Rotate only when a landscape box looks like a sideways portrait card.
+
+    True landscape designs (Impeccable Club History, etc.) stay landscape.
+    """
     h, w = crop.shape[:2]
     if w <= h * 1.12:
         return crop
-    # Landscape box: assume sideways portrait card (soccer cards are usually tall).
-    return cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
+    rotated = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
+    # Prefer the orientation that looks less like white-logo-on-black-mat.
+    keep_score = watermark_mat_score(crop)
+    rot_score = watermark_mat_score(rotated)
+    if rot_score + 0.04 < keep_score:
+        return rotated
+    return crop
 
 
 def _trim_to_card_aspect(crop: np.ndarray) -> np.ndarray:
-    """Center-trim excess strip (often a watermark band) toward 2.5:3.5."""
+    """Trim excess strip toward 2.5:3.5 — portrait or landscape, matching orientation."""
     h, w = crop.shape[:2]
     if h < 32 or w < 32:
         return crop
     aspect = w / float(h)
-    target = _CARD_ASPECT
-    if abs(aspect - target) < 0.04:
+    # Match the nearer standard orientation; do not force landscape → portrait.
+    target = _CARD_ASPECT if aspect <= 1.0 else (1.0 / _CARD_ASPECT)
+    if abs(aspect - target) < 0.05:
         return crop
     if aspect < target:
-        # Too tall → drop rows from the end with less color energy (watermark side).
+        # Too tall for target → keep the most saturated vertical band.
         new_h = max(32, int(round(w / target)))
         if new_h >= h:
             return crop
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
         sat = hsv[:, :, 1].astype(np.float32)
         row_energy = sat.mean(axis=1)
-        # Sliding window of height new_h: keep the most saturated band.
         best_y, best_score = 0, -1.0
-        for y0 in range(0, h - new_h + 1, max(1, (h - new_h) // 40 or 1)):
+        step = max(1, (h - new_h) // 40 or 1)
+        for y0 in range(0, h - new_h + 1, step):
             score = float(row_energy[y0 : y0 + new_h].mean())
             if score > best_score:
                 best_score = score
                 best_y = y0
         return crop[best_y : best_y + new_h, :]
-    # Too wide → trim columns similarly.
+    # Too wide for target → keep the most saturated horizontal band.
     new_w = max(32, int(round(h * target)))
     if new_w >= w:
         return crop
@@ -132,16 +142,32 @@ def _trim_to_card_aspect(crop: np.ndarray) -> np.ndarray:
 
 
 def watermark_white_ratio(image_bgr: np.ndarray, *, y0_frac: float = 0.72) -> float:
-    """Fraction of bright low-sat pixels in the lower band (seller logo heuristic)."""
+    """Fraction of bright low-sat pixels in the lower band (legacy helper / tests)."""
+    white, _dark, _score = _bottom_white_dark(image_bgr, y0_frac=y0_frac)
+    return white
+
+
+def watermark_mat_score(image_bgr: np.ndarray, *, y0_frac: float = 0.72) -> float:
+    """Seller-logo score: white ink co-occurring with dark mat in the lower band."""
+    _white, _dark, score = _bottom_white_dark(image_bgr, y0_frac=y0_frac)
+    return score
+
+
+def _bottom_white_dark(
+    image_bgr: np.ndarray, *, y0_frac: float = 0.72
+) -> tuple[float, float, float]:
     if image_bgr is None or image_bgr.size == 0:
-        return 1.0
+        return 1.0, 1.0, 1.0
     h = image_bgr.shape[0]
     bottom = image_bgr[int(h * y0_frac) :, :]
     if bottom.size == 0:
-        return 0.0
+        return 0.0, 0.0, 0.0
     hsv = cv2.cvtColor(bottom, cv2.COLOR_BGR2HSV)
     white = (hsv[:, :, 2] > 190) & (hsv[:, :, 1] < 50)
-    return float(white.mean())
+    dark = hsv[:, :, 2] < 50
+    w = float(white.mean())
+    d = float(dark.mean())
+    return w, d, w * (0.5 + d)
 
 
 def _crop_via_saturation_projection(image_bgr: np.ndarray) -> np.ndarray | None:
@@ -260,9 +286,9 @@ def detect_and_crop_card(image_bgr: np.ndarray) -> np.ndarray:
             continue
         ch, cw = crop.shape[:2]
         aspect_pen = _aspect_score(cw, ch)
-        wm = watermark_white_ratio(crop)
-        # Prefer card-like aspect and low watermark-white in the lower band.
-        score = -aspect_pen - 2.5 * max(0.0, wm - 0.05)
+        wm = watermark_mat_score(crop)
+        # Prefer card-like aspect and low seller-logo-on-mat score.
+        score = -aspect_pen - 2.5 * max(0.0, wm - 0.04)
         scored.append((score, crop))
 
     if not scored:
@@ -270,10 +296,10 @@ def detect_and_crop_card(image_bgr: np.ndarray) -> np.ndarray:
 
     scored.sort(key=lambda t: t[0], reverse=True)
     best = scored[0][1]
-    wm = watermark_white_ratio(best)
-    if wm > _WATERMARK_WHITE_RATIO_MAX:
+    wm = watermark_mat_score(best)
+    if wm > _WATERMARK_MAT_SCORE_MAX:
         raise CardCropError(
-            f"crop still looks watermark-heavy (white_ratio={wm:.3f}); "
+            f"crop still looks watermark-heavy (mat_score={wm:.3f}); "
             "re-check source or crop manually"
         )
     return best

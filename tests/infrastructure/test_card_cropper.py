@@ -6,6 +6,7 @@ import numpy as np
 from katao_xianyu.infrastructure.card_cropper import (
     OpenCvCardCropper,
     detect_and_crop_card,
+    watermark_mat_score,
     watermark_white_ratio,
 )
 
@@ -49,6 +50,7 @@ def test_enzo_fixture_drops_bajiao_watermark_strip():
     assert image is not None
     assert image.shape[0] == 1024 and image.shape[1] == 1024
     assert watermark_white_ratio(image) > 0.15
+    assert watermark_mat_score(image) > 0.12
 
     cropped = detect_and_crop_card(image)
     ch, cw = cropped.shape[:2]
@@ -56,7 +58,8 @@ def test_enzo_fixture_drops_bajiao_watermark_strip():
     assert cw < image.shape[1] * 0.85
     aspect = cw / float(ch)
     assert 0.55 <= aspect <= 0.90  # portrait card ≈ 0.71
-    # Heuristic stand-in for OCR: watermark white ink gone from lower band
+    # Heuristic stand-in for OCR: seller logo on dark mat gone from lower band
+    assert watermark_mat_score(cropped) < 0.12
     assert watermark_white_ratio(cropped) < 0.12
 
 
