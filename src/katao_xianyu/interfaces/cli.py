@@ -8,6 +8,10 @@ import sys
 from datetime import datetime, timezone
 from typing import Any
 
+from katao_xianyu.application.backfill_listing import (
+    BACKFILL_SOURCE,
+    BackfillListing,
+)
 from katao_xianyu.application.build_draft import BuildDraft
 from katao_xianyu.application.list_wins import ListPendingWins
 from katao_xianyu.application.prepare_listing_image import (
@@ -228,10 +232,15 @@ def cmd_sync_wall_drafts(args: argparse.Namespace, settings: Settings) -> int:
     wins, state, _item_page = _compose(settings)
     builder = BuildDraft(wins, settings.pricing)
     writer = _wall_writer(settings)
+    existing_by_id = {
+        str(row.get("item_id")): row for row in writer.store.list_drafts()
+    }
     rows: list[dict[str, Any]] = []
+    win_ids: set[str] = set()
     for card in wins.list_wins():
+        win_ids.add(card.external_id)
         draft = builder.from_card(card)
-        existing = writer.get_existing(card.external_id)
+        existing = existing_by_id.get(card.external_id)
         crop_path = ""
         image_url = ""
         if existing:
@@ -256,16 +265,65 @@ def cmd_sync_wall_drafts(args: argparse.Namespace, settings: Settings) -> int:
             existing=existing,
         )
         rows.append(row)
+    # Keep backfilled rows that are not in current live wins (§8).
+    preserved = 0
+    for item_id, existing in existing_by_id.items():
+        if item_id in win_ids:
+            continue
+        if str(existing.get("source") or "") != BACKFILL_SOURCE:
+            continue
+        rows.append(existing)
+        preserved += 1
     payload = writer.store.replace_all(rows)
     _print_json(
         {
             "ok": True,
             "count": len(rows),
+            "preserved_backfill": preserved,
             "listing_drafts_path": str(settings.listing_drafts_path),
             "updated_at": payload.get("updated_at"),
             "drafts": rows,
         }
     )
+    return 0
+
+
+def cmd_backfill(args: argparse.Namespace, settings: Settings) -> int:
+    """补录老卡：卡淘主图裁切 → 文案模板 → 写入 listing-drafts（不动已有 13 条）。"""
+    if args.upload and not settings.image_host_ready:
+        raise SystemExit("IMAGE_OSS_* not configured; cannot upload cropped image")
+    item_page = CardHobbyItemPageClient()
+    # Dummy win source: prepare uses explicit source_url from item page.
+    wins = LiveJsonWinSource(
+        settings.results_dir,
+        settings.runs_dir,
+        item_page=item_page,
+        resolve_missing_images=False,
+    )
+    cropper = OpenCvCardCropper(settings.crops_dir, force=args.force)
+    host = build_image_host(settings.image_oss)
+    preparer = PrepareListingImage(
+        wins,
+        cropper,
+        host,
+        key_prefix=settings.image_oss_key_prefix,
+        item_images=item_page,
+    )
+    backfill = BackfillListing(
+        preparer=preparer,
+        writer=_wall_writer(settings),
+        pricing=settings.pricing,
+        item_images=item_page,
+        require_upload=bool(args.upload),
+    )
+    result = backfill.execute(
+        item_id=args.id,
+        player=args.player,
+        description=args.description,
+        cost_yuan=args.cost_yuan,
+    )
+    result["listing_drafts_path"] = str(settings.listing_drafts_path)
+    _print_json(result)
     return 0
 
 
@@ -382,6 +440,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rebuild state/listing-drafts.json for muse wall feed",
     )
     sync.set_defaults(func=cmd_sync_wall_drafts)
+
+    backfill = sub.add_parser(
+        "backfill",
+        help="Backfill a missing win into listing-drafts (jqimg crop + copy template)",
+    )
+    backfill.add_argument("--id", required=True, help="CardHobby item id")
+    backfill.add_argument("--player", required=True, help="Player name from wall record")
+    backfill.add_argument(
+        "--description",
+        required=True,
+        help="Card-face description used as parse source (do not invent fields)",
+    )
+    backfill.add_argument(
+        "--cost-yuan",
+        type=float,
+        required=True,
+        help="Deal / hammer price in yuan",
+    )
+    backfill.add_argument(
+        "--upload",
+        action="store_true",
+        help="Upload cropped JPEG to IMAGE_OSS_* (recommended for wall-ready)",
+    )
+    backfill.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-crop even if state/crops/{id}.jpg exists",
+    )
+    backfill.set_defaults(func=cmd_backfill)
 
     create = sub.add_parser(
         "create-unpublished",

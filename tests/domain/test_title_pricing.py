@@ -23,22 +23,32 @@ def test_build_title_from_identity_not_auction_watermark():
     assert "腕龙" not in title
     assert "Panini" in title
     assert "Pique" in title
+    assert "/50" in title
+    assert "39/50" not in title
     assert len(title) <= 60
 
 
-def test_build_content_includes_merchant_code():
+def test_build_content_omits_merchant_code_and_uses_print_run():
     card = WonCard(
         external_id="153282293",
         source_task="demo-LIVE",
         auction_title="【腕龙代卖】不要用这个",
         cost_yuan=220.0,
         image_url="https://images.cardhobby.com/x.jpg",
-        identity=CardIdentity(brand="Panini", player_query="Gerard Pique"),
+        identity=CardIdentity(
+            brand="Panini",
+            player_query="Gerard Pique",
+            serial="39",
+            print_run="50",
+        ),
     )
     content = build_content(card)
-    assert "153282293" in content
+    assert "商家编码" not in content
+    assert "153282293" not in content
     assert "腕龙" not in content
     assert "Gerard Pique" in content
+    assert "/50" in content
+    assert "39/50" not in content
 
 
 def test_suggest_price_never_below_cost():

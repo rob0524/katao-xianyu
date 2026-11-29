@@ -25,6 +25,10 @@ _SERIES_ALIASES: tuple[tuple[str, tuple[str, str]], ...] = (
     ("national treasures", ("National Treasures", "国宝")),
     ("immaculate", ("Immaculate", "爱咪咪")),
     ("爱咪咪", ("Immaculate", "爱咪咪")),
+    ("impeccable", ("Impeccable", "Impeccable")),
+    ("小真金", ("Impeccable", "Impeccable")),
+    ("revolution", ("Revolution", "革命")),
+    ("革命", ("Revolution", "革命")),
     ("royalty", ("Royalty", "王权")),
     ("王权", ("Royalty", "王权")),
     ("chronicles", ("Chronicles", "编年史")),
@@ -51,8 +55,74 @@ _SERIES_ALIASES: tuple[tuple[str, tuple[str, str]], ...] = (
     ("世界杯", ("World Cup", "世界杯")),
 )
 
+# Series alias strings (CN/EN) must not become player candidates.
+_SERIES_ALIAS_TOKENS: frozenset[str] = frozenset(
+    alias for alias, _pair in _SERIES_ALIASES
+) | frozenset(
+    {
+        display
+        for _alias, (_series, display) in _SERIES_ALIASES
+    }
+) | frozenset(
+    {
+        series
+        for _alias, (series, _display) in _SERIES_ALIASES
+    }
+)
+
+# League / club / filler words often left in auction titles.
+_PLAYER_NOISE_CN: frozenset[str] = frozenset(
+    {
+        "英超",
+        "德甲",
+        "西甲",
+        "意甲",
+        "法甲",
+        "欧冠",
+        "欧联",
+        "世界杯",
+        "曼城",
+        "曼联",
+        "切尔西",
+        "阿森纳",
+        "利物浦",
+        "皇马",
+        "巴萨",
+        "巴塞罗那",
+        "拜仁",
+        "德国",
+        "葡萄牙",
+        "西班牙",
+        "巴西",
+        "法国",
+        "英格兰",
+        "意大利",
+        "荷兰",
+        "阿根廷",
+        "二娃",
+        "特卡",
+        "折射",
+        "收藏",
+        "必备",
+        "俱乐部",
+        "历史签",
+        "大比例",
+        "已拍",
+        "多图",
+        "看品",
+        "金球先生",
+        "俱乐部历史签",
+        "已拍多图看",
+        "已拍多图",
+        "多图看",
+        "瑕疵如图",
+        "收藏必备",
+    }
+)
+
 _NOISE_PATTERNS = (
     r"^【[^】]*】",
+    r"#[^#\s]+#",
     r"拔脚[^\s]*",
     r"腕龙[^\s]*",
     r"代卖",
@@ -64,8 +134,11 @@ _NOISE_PATTERNS = (
     r"\bRC\b",
 )
 
+# a/b编 → serial=a, print_run=b; /c编 or c编 → print_run only
 _SERIAL_RE = re.compile(
-    r"(?P<a>\d+)\s*/\s*(?P<b>\d+)\s*编?|(?P<slash>/\s*(?P<c>\d+)\s*编)"
+    r"(?P<a>\d+)\s*/\s*(?P<b>\d+)\s*编?"
+    r"|(?P<slash>/\s*(?P<c>\d+)\s*编)"
+    r"|(?P<solo>(?P<d>\d+)\s*编)"
 )
 _YEAR_RE = re.compile(
     r"\b((?:19|20)\d{2}(?:\s*[-/]\s*(?:\d{2}|\d{4}))?)\b"
@@ -83,7 +156,41 @@ _ATTR_FORMS: tuple[tuple[str, str, bool], ...] = (
 )
 _PARALLEL_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{1,12}折)")
 _CN_NAME_RE = re.compile(r"[\u4e00-\u9fff·•]{2,8}")
-_EN_NAME_RE = re.compile(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3})\b")
+_EN_NAME_RE = re.compile(
+    r"\b([A-ZÀ-ÖØ-Ý][A-Za-zÀ-öø-ÿ''.-]+(?:\s+[A-ZÀ-ÖØ-Ý][A-Za-zÀ-öø-ÿ''.-]+){0,3})\b"
+)
+_EN_BRAND_BLOCK: frozenset[str] = frozenset(
+    {
+        "panini",
+        "topps",
+        "donruss",
+        "futera",
+        "bowman",
+        "leaf",
+        "immaculate",
+        "impeccable",
+        "revolution",
+        "royalty",
+        "chrome",
+        "prizm",
+        "select",
+        "finest",
+        "merlin",
+        "flagship",
+        "chronicles",
+        "mosaic",
+        "inception",
+        "museum",
+        "world",
+        "cup",
+        "upper",
+        "deck",
+        "stadium",
+        "club",
+        "national",
+        "treasures",
+    }
+)
 
 
 def _strip_noise(title: str) -> str:
@@ -132,8 +239,16 @@ def _take_serial(text: str) -> tuple[str, str | None, str]:
     if match.group("a") and match.group("b"):
         serial = match.group("a")
         print_run = match.group("b")
+    elif match.group("c"):
+        # /199编 → listing shows /199; keep volume in print_run
+        serial = ""
+        print_run = match.group("c")
+    elif match.group("d"):
+        # 94编 → print-run only
+        serial = ""
+        print_run = match.group("d")
     else:
-        serial = match.group("c") or ""
+        serial = ""
         print_run = None
     cleaned = (text[: match.start()] + " " + text[match.end() :]).strip()
     return serial, print_run, " ".join(cleaned.split())
@@ -179,62 +294,78 @@ def _take_attributes(text: str) -> tuple[str, bool, tuple[str, ...], str]:
     return attr, signed, tuple(parallels), " ".join(remaining.split())
 
 
+def _is_blocked_player_token(name: str) -> bool:
+    raw = name.strip("·•")
+    if len(raw) < 2:
+        return True
+    if raw in _SERIES_ALIAS_TOKENS or raw in _PLAYER_NOISE_CN:
+        return True
+    if raw in {
+        "物料",
+        "签字",
+        "卡签",
+        "切割",
+        "银折",
+        "新秀",
+        "平行",
+        "编",
+        "折射",
+        "特卡",
+    }:
+        return True
+    # Compound leftovers like 俱乐部历史签 / 已拍多图看
+    for noise in _PLAYER_NOISE_CN:
+        if len(noise) >= 2 and noise in raw:
+            return True
+    lower = raw.lower()
+    if lower in _EN_BRAND_BLOCK:
+        return True
+    if lower in {b[0] for b in _BRANDS}:
+        return True
+    # Block series English/display tokens case-insensitively
+    for token in _SERIES_ALIAS_TOKENS:
+        if token.lower() == lower:
+            return True
+    return False
+
+
 def _take_players(text: str) -> tuple[tuple[str, ...], str]:
-    """Extract player labels without guessing beyond tokens still in the title."""
+    """Extract player labels without guessing beyond tokens still in the title.
+
+    Prefer Latin player names when present; never treat series aliases / league
+    scene words (英超、革命, …) as players.
+    """
     players: list[str] = []
     remaining = text
 
-    # Prefer explicit Chinese names still present after structured tokens removed.
-    for match in _CN_NAME_RE.finditer(text):
-        name = match.group(0).strip("·•")
-        if len(name) < 2:
+    for match in _EN_NAME_RE.finditer(text):
+        name = match.group(1).strip()
+        if _is_blocked_player_token(name):
             continue
-        # Skip leftover series/product Chinese already handled elsewhere
-        if name in {
-            "爱咪咪",
-            "王权",
-            "编年史",
-            "杜蕾斯",
-            "杜雷斯",
-            "马赛克",
-            "梅林",
-            "旗舰",
-            "盗梦",
-            "博物馆",
-            "元年",
-            "欧冠",
-            "世界杯",
-            "物料",
-            "签字",
-            "卡签",
-            "切割",
-            "银折",
-            "新秀",
-        }:
+        # Require at least first+last for Latin names, or a long single token
+        parts = name.split()
+        if len(parts) == 1 and len(parts[0]) < 6:
             continue
         if name not in players:
             players.append(name)
         remaining = remaining.replace(match.group(0), " ")
 
+    cn_players: list[str] = []
+    for match in _CN_NAME_RE.finditer(text):
+        name = match.group(0).strip("·•")
+        if _is_blocked_player_token(name):
+            continue
+        if name not in cn_players:
+            cn_players.append(name)
+        remaining = remaining.replace(match.group(0), " ")
+
     if not players:
-        for match in _EN_NAME_RE.finditer(text):
-            name = match.group(1).strip()
-            if name.lower() in {b[0] for b in _BRANDS} | {
-                "panini",
-                "topps",
-                "donruss",
-                "immaculate",
-                "royalty",
-                "chrome",
-                "prizm",
-                "select",
-                "world",
-                "cup",
-            }:
-                continue
+        players = cn_players
+    else:
+        # Keep Chinese names as secondary labels when English already chosen
+        for name in cn_players:
             if name not in players:
                 players.append(name)
-            remaining = remaining.replace(match.group(0), " ")
 
     return tuple(players), " ".join(remaining.split())
 

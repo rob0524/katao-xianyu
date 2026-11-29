@@ -18,8 +18,8 @@ src/katao_xianyu/
 
 | 层 | 职责 |
 | --- | --- |
-| domain | `WonCard` / `ListingDraft`；`build_title` / `build_content` / `suggest_price_fen` / `parse_identity_from_auction_title` |
-| application | `ListPendingWins` / `BuildDraft` / `PrepareListingImage` / `PublishListing` / `ProbeShop` / `WallDraftWriter` |
+| domain | `WonCard` / `ListingDraft`；`listing_copy` 模板 + `build_title` / `build_content`；`suggest_price_fen` / `parse_identity_from_auction_title` |
+| application | `ListPendingWins` / `BuildDraft` / `PrepareListingImage` / `BackfillListing` / `PublishListing` / `ProbeShop` / `WallDraftWriter` |
 | infrastructure | `LiveJsonWinSource` / `CardHobbyItemPageClient` / `OpenCvCardCropper` / `JsonListingDraftsStore` / `GoofishGateway` |
 | interfaces | `cli.py`：装依赖、调用例 |
 
@@ -29,7 +29,8 @@ src/katao_xianyu/
 
 1. **identity**：优先 `runs/*/list.json`（若存在）；否则从 `auction_title` 解析 year/brand/series/player/编号/签字物料。解析不到的字段留空，不编造。  
 2. **图片**：优先 summary/list 已有 image；否则抓取 `https://www.cardhobby.com.cn/market/item/{id}` 的 `jqimg` 主图（墙补图同款路径）。再经 OpenCV 裁切去周边水印。  
-3. **回写文件**：`state/listing-drafts.json`（与防重用的 `listing-state.json` 分开）。`draft` / `prepare-image` / `create-unpublished` 成功后自动 upsert；也可用 `sync-wall-drafts` 全量重建。
+3. **回写文件**：`state/listing-drafts.json`（与防重用的 `listing-state.json` 分开）。`draft` / `prepare-image` / `create-unpublished` / `backfill` 成功后自动 upsert；也可用 `sync-wall-drafts` 全量重建（会保留 `source=backfill` 的老卡行）。  
+4. **文案**：`domain/listing_copy.py` 管标题/介绍模板；编号只写印量（`/99`），介绍不带商家编码；`outer_id` 仍传 itemId。
 
 `listing-drafts.json` 字段：
 
@@ -88,6 +89,8 @@ python -m katao_xianyu prepare-image --id 153912665 --force
 python -m katao_xianyu sync-wall-drafts
 # 配置 IMAGE_OSS_* 后：
 python -m katao_xianyu prepare-image --id 153912665 --upload
+# 老卡补录（无 live-summary 时）：
+python -m katao_xianyu backfill --id 153189819 --player 达洛特 --description "2026 Topps Finest 签字蓝折 24/150" --cost-yuan 75 --upload
 # 正式上架（墙侧）：
 python -m katao_xianyu create-unpublished --id 153912665 --title-prefix ""
 ```
