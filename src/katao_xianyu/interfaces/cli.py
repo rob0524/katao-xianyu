@@ -301,7 +301,13 @@ def cmd_backfill(args: argparse.Namespace, settings: Settings) -> int:
         item_page=item_page,
         resolve_missing_images=False,
     )
-    cropper = OpenCvCardCropper(settings.crops_dir, force=args.force)
+    # --force: re-crop cache + accept watermark-heavy crops after human review
+    # (e.g. Dalot 153189819 where mat sits below a clean card face).
+    cropper = OpenCvCardCropper(
+        settings.crops_dir,
+        force=args.force,
+        allow_watermark_heavy=bool(args.force),
+    )
     host = build_image_host(settings.image_oss)
     preparer = PrepareListingImage(
         wins,
@@ -480,7 +486,10 @@ def build_parser() -> argparse.ArgumentParser:
     backfill.add_argument(
         "--force",
         action="store_true",
-        help="Re-crop even if state/crops/{id}.jpg exists",
+        help=(
+            "Re-crop even if state/crops/{id}.jpg exists; also accept crops that "
+            "fail the watermark-mat heuristic after human review of the source image"
+        ),
     )
     backfill.set_defaults(func=cmd_backfill)
 

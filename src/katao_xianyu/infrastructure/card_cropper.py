@@ -17,6 +17,10 @@ _ASPECT_TOL = 0.22
 # Bottom strip: white ink on dark mat → seller logo like 「拔脚怒射」.
 # (Pure white card panels, e.g. Impeccable签名区, must not trip this.)
 _WATERMARK_MAT_SCORE_MAX = 0.18
+# Reject high-sat "islands" (e.g. Futera Unique patch window) that are not the card.
+_MIN_SAT_AREA_RATIO = 0.18
+# Final crop must cover enough of the source; ~7% = middle-of-card failure mode.
+_MIN_FINAL_AREA_RATIO = 0.16
 
 
 class CardCropError(RuntimeError):
@@ -199,7 +203,8 @@ def _crop_via_saturation_projection(image_bgr: np.ndarray) -> np.ndarray | None:
     x0, x1 = col_span
     bw, bh = x1 - x0, y1 - y0
     area_ratio = (bw * bh) / float(h * w)
-    if area_ratio < 0.08 or area_ratio > 0.85:
+    # Patch windows / jersey color blobs are colorful but tiny vs the real card.
+    if area_ratio < _MIN_SAT_AREA_RATIO or area_ratio > 0.85:
         return None
     if not _aspect_ok(bw, bh) and _aspect_score(bw, bh) > 0.35:
         # Still accept if close after trim
@@ -247,7 +252,16 @@ def _crop_via_edges(image_bgr: np.ndarray) -> np.ndarray | None:
         cy = m["m01"] / m["m00"]
         dist = np.linalg.norm(np.array([cx, cy]) - center) / max(w, h)
         aspect_pen = _aspect_score(bw, bh)
-        score = ratio - 0.35 * dist - 0.8 * aspect_pen
+        # Preview the axis-aligned crop: penalize seller logo on dark mat under the card.
+        preview = image_bgr[y : y + bh, x : x + bw]
+        wm = watermark_mat_score(preview)
+        # Soft penalty under the reject threshold so a slightly larger clean card
+        # beats a tight crop that only covers the jersey/patch window.
+        if wm <= _WATERMARK_MAT_SCORE_MAX:
+            wm_pen = 0.6 * wm
+        else:
+            wm_pen = 2.5 * wm
+        score = ratio - 0.35 * dist - 0.8 * aspect_pen - wm_pen
         is_quad = len(approx) == 4 and cv2.isContourConvex(approx)
         if is_quad:
             score += 0.08
@@ -262,10 +276,15 @@ def _crop_via_edges(image_bgr: np.ndarray) -> np.ndarray | None:
     return _axis_aligned_crop(image_bgr, shape)
 
 
-def detect_and_crop_card(image_bgr: np.ndarray) -> np.ndarray:
+def detect_and_crop_card(
+    image_bgr: np.ndarray, *, allow_watermark_heavy: bool = False
+) -> np.ndarray:
     """Detect the dominant card rectangle and return a cropped BGR image."""
     if image_bgr is None or image_bgr.size == 0:
         raise CardCropError("empty image")
+
+    src_h, src_w = image_bgr.shape[:2]
+    src_area = float(src_h * src_w)
 
     attempts: list[np.ndarray] = []
     sat_crop = _crop_via_saturation_projection(image_bgr)
@@ -285,22 +304,42 @@ def detect_and_crop_card(image_bgr: np.ndarray) -> np.ndarray:
         if crop.size == 0 or min(crop.shape[:2]) < 32:
             continue
         ch, cw = crop.shape[:2]
+        area_ratio = (ch * cw) / src_area
+        # Futera Unique patch-window failure: colorful middle strip ~7% of frame.
+        if area_ratio < _MIN_FINAL_AREA_RATIO:
+            continue
         aspect_pen = _aspect_score(cw, ch)
         wm = watermark_mat_score(crop)
-        # Prefer card-like aspect and low seller-logo-on-mat score.
-        score = -aspect_pen - 2.5 * max(0.0, wm - 0.04)
+        # Skip logo-on-mat crops unless caller explicitly allows them.
+        if wm > _WATERMARK_MAT_SCORE_MAX and not allow_watermark_heavy:
+            continue
+        # Prefer card-like aspect + clean mat; mild preference for covering enough of the frame.
+        score = -aspect_pen - 3.0 * max(0.0, wm - 0.04) + 0.55 * area_ratio
         scored.append((score, crop))
 
     if not scored:
-        raise CardCropError("cropped region too small")
+        raise CardCropError(
+            "no credible card crop (candidates too small or watermark-heavy); "
+            "refuse partial patch-window crops; use backfill --force only after human review"
+        )
 
     scored.sort(key=lambda t: t[0], reverse=True)
     best = scored[0][1]
+    best_ratio = (best.shape[0] * best.shape[1]) / src_area
+    if best_ratio < _MIN_FINAL_AREA_RATIO:
+        raise CardCropError(
+            f"crop area too small ({best_ratio:.1%} of source); refusing partial card face"
+        )
     wm = watermark_mat_score(best)
-    if wm > _WATERMARK_MAT_SCORE_MAX:
+    if wm > _WATERMARK_MAT_SCORE_MAX and not allow_watermark_heavy:
         raise CardCropError(
             f"crop still looks watermark-heavy (mat_score={wm:.3f}); "
-            "re-check source or crop manually"
+            "re-check source or crop manually (backfill --force accepts after human review)"
+        )
+    if wm > _WATERMARK_MAT_SCORE_MAX and allow_watermark_heavy:
+        log.warning(
+            "accepting watermark-heavy crop (mat_score=%.3f) because allow_watermark_heavy=True",
+            wm,
         )
     return best
 
@@ -322,9 +361,16 @@ def download_image(url: str, *, timeout: float = 60.0) -> np.ndarray:
 class OpenCvCardCropper:
     """Download + OpenCV card-face crop with local JPEG cache under crops_dir."""
 
-    def __init__(self, crops_dir: Path, *, force: bool = False) -> None:
+    def __init__(
+        self,
+        crops_dir: Path,
+        *,
+        force: bool = False,
+        allow_watermark_heavy: bool = False,
+    ) -> None:
         self._crops_dir = crops_dir
         self._force = force
+        self._allow_watermark_heavy = allow_watermark_heavy
 
     def crop_to_file(self, *, source_url: str, external_id: str) -> Path:
         self._crops_dir.mkdir(parents=True, exist_ok=True)
@@ -333,7 +379,9 @@ class OpenCvCardCropper:
             return out
 
         image = download_image(source_url)
-        cropped = detect_and_crop_card(image)
+        cropped = detect_and_crop_card(
+            image, allow_watermark_heavy=self._allow_watermark_heavy
+        )
         ok = cv2.imwrite(str(out), cropped, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         if not ok or not out.is_file():
             raise CardCropError(f"failed to write crop file: {out}")

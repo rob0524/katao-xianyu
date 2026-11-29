@@ -24,19 +24,14 @@ class ItemImageResolver(Protocol):
 
 
 def apply_player_hint(identity: CardIdentity, player: str) -> CardIdentity:
-    """Use wall-provided player when description has no / incomplete player token."""
+    """CLI/wall ``--player`` always wins over the parser.
+
+    Backfill callers pass the human-verified name from the wall. Parser output
+    is only used when ``player`` is empty.
+    """
     name = (player or "").strip()
     if not name:
         return identity
-    if identity.player_query or identity.players:
-        if name in identity.players or name == identity.player_query:
-            return identity
-        players = (name, *identity.players)
-        return replace(
-            identity,
-            players=players,
-            player_query=identity.player_query or name,
-        )
     return replace(identity, players=(name,), player_query=name)
 
 
