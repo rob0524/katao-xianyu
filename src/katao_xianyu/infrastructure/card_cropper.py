@@ -262,7 +262,9 @@ def _crop_via_edges(image_bgr: np.ndarray) -> np.ndarray | None:
     return _axis_aligned_crop(image_bgr, shape)
 
 
-def detect_and_crop_card(image_bgr: np.ndarray) -> np.ndarray:
+def detect_and_crop_card(
+    image_bgr: np.ndarray, *, allow_watermark_heavy: bool = False
+) -> np.ndarray:
     """Detect the dominant card rectangle and return a cropped BGR image."""
     if image_bgr is None or image_bgr.size == 0:
         raise CardCropError("empty image")
@@ -297,10 +299,15 @@ def detect_and_crop_card(image_bgr: np.ndarray) -> np.ndarray:
     scored.sort(key=lambda t: t[0], reverse=True)
     best = scored[0][1]
     wm = watermark_mat_score(best)
-    if wm > _WATERMARK_MAT_SCORE_MAX:
+    if wm > _WATERMARK_MAT_SCORE_MAX and not allow_watermark_heavy:
         raise CardCropError(
             f"crop still looks watermark-heavy (mat_score={wm:.3f}); "
-            "re-check source or crop manually"
+            "re-check source or crop manually (backfill --force accepts after human review)"
+        )
+    if wm > _WATERMARK_MAT_SCORE_MAX and allow_watermark_heavy:
+        log.warning(
+            "accepting watermark-heavy crop (mat_score=%.3f) because allow_watermark_heavy=True",
+            wm,
         )
     return best
 
@@ -322,9 +329,16 @@ def download_image(url: str, *, timeout: float = 60.0) -> np.ndarray:
 class OpenCvCardCropper:
     """Download + OpenCV card-face crop with local JPEG cache under crops_dir."""
 
-    def __init__(self, crops_dir: Path, *, force: bool = False) -> None:
+    def __init__(
+        self,
+        crops_dir: Path,
+        *,
+        force: bool = False,
+        allow_watermark_heavy: bool = False,
+    ) -> None:
         self._crops_dir = crops_dir
         self._force = force
+        self._allow_watermark_heavy = allow_watermark_heavy
 
     def crop_to_file(self, *, source_url: str, external_id: str) -> Path:
         self._crops_dir.mkdir(parents=True, exist_ok=True)
@@ -333,7 +347,9 @@ class OpenCvCardCropper:
             return out
 
         image = download_image(source_url)
-        cropped = detect_and_crop_card(image)
+        cropped = detect_and_crop_card(
+            image, allow_watermark_heavy=self._allow_watermark_heavy
+        )
         ok = cv2.imwrite(str(out), cropped, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         if not ok or not out.is_file():
             raise CardCropError(f"failed to write crop file: {out}")

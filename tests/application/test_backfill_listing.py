@@ -22,6 +22,22 @@ def test_apply_player_hint_fills_missing_player():
     assert filled.print_run == "150" or filled.serial == "24"
 
 
+def test_apply_player_hint_overrides_wrong_parse():
+    """Wall --player must replace parser mistakes like Unique / 传奇签."""
+    identity = parse_identity_from_auction_title("2024 Futera Unique 物料 12/20编 铜平行")
+    filled = apply_player_hint(identity, "埃拉诺")
+    assert filled.player_query == "埃拉诺"
+    assert filled.players == ("埃拉诺",)
+    assert "Unique" not in filled.players
+
+    kakao = parse_identity_from_auction_title(
+        "2026-27 Topps Flagship 德甲旗舰 传奇签 签字"
+    )
+    filled_kakao = apply_player_hint(kakao, "卡考")
+    assert filled_kakao.player_query == "卡考"
+    assert filled_kakao.players == ("卡考",)
+
+
 def test_backfill_writes_ready_row(tmp_path: Path):
     crop = tmp_path / "153189819.jpg"
     crop.write_bytes(b"fake-jpeg")

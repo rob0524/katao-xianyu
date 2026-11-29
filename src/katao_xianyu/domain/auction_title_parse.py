@@ -46,12 +46,14 @@ _SERIES_ALIASES: tuple[tuple[str, tuple[str, str]], ...] = (
     ("chrome", ("Chrome", "Chrome")),
     ("select", ("Select", "Select")),
     ("finest", ("Finest", "Finest")),
+    ("unique", ("Unique", "Unique")),
     ("inception", ("Inception", "盗梦")),
     ("盗梦", ("Inception", "盗梦")),
     ("museum", ("Museum Collection", "博物馆")),
     ("博物馆", ("Museum Collection", "博物馆")),
     ("元年", ("Donruss", "元年")),
     ("欧冠", ("UCL", "欧冠")),
+    ("world cup", ("World Cup", "世界杯")),
     ("世界杯", ("World Cup", "世界杯")),
 )
 
@@ -117,7 +119,50 @@ _PLAYER_NOISE_CN: frozenset[str] = frozenset(
         "多图看",
         "瑕疵如图",
         "收藏必备",
+        "传奇签",
+        "铜平行",
+        "银平行",
+        "金平行",
+        "德甲旗舰",
     }
+)
+
+# Parallel / insert / product codes that must never become player names.
+_PLAYER_BLOCK_EN: frozenset[str] = frozenset(
+    {
+        "press proof",
+        "press",
+        "proof",
+        "fifa",
+        "pz",
+        "ssp",
+        "unique",
+        "world",
+        "cup",
+        "select",
+        "prizm",
+        "chrome",
+        "flagship",
+        "merlin",
+        "finest",
+        "revolution",
+        "immaculate",
+        "impeccable",
+        "royalty",
+        "mosaic",
+        "chronicles",
+        "donruss",
+        "panini",
+        "topps",
+        "futera",
+    }
+)
+_PLAYER_PREFIX_PHRASES: tuple[str, ...] = (
+    "press proof",
+    "world cup",
+)
+_PLAYER_CODE_TOKENS: frozenset[str] = frozenset(
+    {"PZ", "SSP", "RC", "AU", "GU", "JA", "SP", "CSP"}
 )
 
 _NOISE_PATTERNS = (
@@ -311,6 +356,10 @@ def _is_blocked_player_token(name: str) -> bool:
         "编",
         "折射",
         "特卡",
+        "传奇签",
+        "铜平行",
+        "银平行",
+        "金平行",
     }:
         return True
     # Long compound leftovers only (avoid short substring false positives)
@@ -318,9 +367,11 @@ def _is_blocked_player_token(name: str) -> bool:
         if len(noise) >= 4 and noise in raw and noise != raw:
             return True
     lower = raw.lower()
-    if lower in _EN_BRAND_BLOCK:
+    if lower in _EN_BRAND_BLOCK or lower in _PLAYER_BLOCK_EN:
         return True
     if lower in {b[0] for b in _BRANDS}:
+        return True
+    if raw.upper() in _PLAYER_CODE_TOKENS:
         return True
     # Block series English/display tokens case-insensitively
     for token in _SERIES_ALIAS_TOKENS:
@@ -329,22 +380,52 @@ def _is_blocked_player_token(name: str) -> bool:
     return False
 
 
+def _strip_player_prefixes(name: str) -> str:
+    """Drop leading parallel/set codes glued onto Latin player names.
+
+    Examples: ``Press Proof Pepe`` → ``Pepe``; ``PZ Jose Maria Gimenez`` →
+    ``Jose Maria Gimenez``; ``FIFA Gerard Pique`` → ``Gerard Pique``.
+    """
+    parts = name.split()
+    while parts:
+        lowered = " ".join(parts).lower()
+        stripped = False
+        for phrase in _PLAYER_PREFIX_PHRASES:
+            phrase_parts = phrase.split()
+            n = len(phrase_parts)
+            if len(parts) > n and [p.lower() for p in parts[:n]] == phrase_parts:
+                parts = parts[n:]
+                stripped = True
+                break
+        if stripped:
+            continue
+        head = parts[0]
+        if head.upper() in _PLAYER_CODE_TOKENS or head.lower() in _PLAYER_BLOCK_EN:
+            parts = parts[1:]
+            continue
+        break
+    return " ".join(parts).strip()
+
+
 def _take_players(text: str) -> tuple[tuple[str, ...], str]:
     """Extract player labels without guessing beyond tokens still in the title.
 
     Prefer Latin player names when present; never treat series aliases / league
-    scene words (英超、革命, …) as players.
+    scene words / parallel codes (英超、革命、Press Proof、PZ、FIFA, …) as players.
     """
     players: list[str] = []
     remaining = text
 
     for match in _EN_NAME_RE.finditer(text):
-        name = match.group(1).strip()
-        if _is_blocked_player_token(name):
+        raw_name = match.group(1).strip()
+        name = _strip_player_prefixes(raw_name)
+        if not name or _is_blocked_player_token(name):
             continue
         # Require at least first+last for Latin names, or a long single token
         parts = name.split()
-        if len(parts) == 1 and len(parts[0]) < 6:
+        if len(parts) == 1 and len(parts[0]) < 4:
+            continue
+        if len(parts) == 1 and parts[0].lower() in _PLAYER_BLOCK_EN:
             continue
         if name not in players:
             players.append(name)
@@ -370,6 +451,12 @@ def _take_players(text: str) -> tuple[tuple[str, ...], str]:
     return tuple(players), " ".join(remaining.split())
 
 
+_PRODUCT_LINE_RE = re.compile(
+    r"\bPress\s+Proof\b|\bCase\s+Hit\b|\bSuperfractor\b",
+    flags=re.IGNORECASE,
+)
+
+
 def parse_identity_from_auction_title(title: str) -> CardIdentity:
     """Parse structured identity from auction_title. Empty fields stay empty."""
     if not title or not title.strip():
@@ -381,6 +468,8 @@ def parse_identity_from_auction_title(title: str) -> CardIdentity:
     series, series_display, text = _take_series(text)
     serial, print_run, text = _take_serial(text)
     attribute_form, signed, parallels, text = _take_attributes(text)
+    # Drop parallel/product-line labels so they cannot steal the player slot.
+    text = " ".join(_PRODUCT_LINE_RE.sub(" ", text).split())
     # Only extract player tokens when the title already looks structured.
     # Avoid treating arbitrary Chinese phrases as player names.
     # Include print_run: slash/solo forms (/99编, 94编) leave serial empty.

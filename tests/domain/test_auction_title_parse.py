@@ -80,6 +80,48 @@ def test_parse_does_not_invent_when_sparse():
     assert identity.players == ()
 
 
+def test_parse_pepe_not_press_proof():
+    title = "2015 Panini Donruss 元年 Pepe 佩佩 Press Proof 45/199"
+    identity = parse_identity_from_auction_title(title)
+    assert "Press Proof" not in identity.players
+    assert "Press" not in identity.player_query
+    assert (
+        identity.player_query in {"Pepe", "佩佩"}
+        or "Pepe" in identity.players
+        or "佩佩" in identity.players
+    )
+    title_out = build_title(identity, fallback="153802898")
+    assert "Press Proof" not in title_out
+    assert "Pepe" in title_out or "佩佩" in title_out
+
+
+def test_parse_gimenez_strips_pz_code():
+    title = "2022 Panini World Cup Prizm 世界杯 PZ Jose Maria Gimenez 签字"
+    identity = parse_identity_from_auction_title(title)
+    assert not identity.player_query.startswith("PZ")
+    assert "PZ" not in identity.players
+    assert "Gimenez" in identity.player_query or any(
+        "Gimenez" in p for p in identity.players
+    )
+
+
+def test_parse_pique_strips_fifa():
+    title = "2024-25 panini select FIFA Gerard Pique 签字"
+    identity = parse_identity_from_auction_title(title)
+    assert not identity.player_query.upper().startswith("FIFA")
+    assert "FIFA" not in identity.players
+    assert "Pique" in identity.player_query or any("Pique" in p for p in identity.players)
+
+
+def test_parse_futera_unique_not_player():
+    title = "2024 Futera Unique 物料 12/20编 铜平行"
+    identity = parse_identity_from_auction_title(title)
+    assert identity.series == "Unique"
+    assert identity.player_query != "Unique"
+    assert "Unique" not in identity.players
+    assert "铜平行" not in identity.players
+
+
 def test_print_run_only_still_extracts_player():
     """Slash/solo 编 leaves serial empty; player gate must still open."""
     identity = parse_identity_from_auction_title("罗德里 /99编")
