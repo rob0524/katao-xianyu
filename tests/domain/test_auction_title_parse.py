@@ -80,6 +80,18 @@ def test_parse_does_not_invent_when_sparse():
     assert identity.players == ()
 
 
+def test_print_run_only_still_extracts_player():
+    """Slash/solo 编 leaves serial empty; player gate must still open."""
+    identity = parse_identity_from_auction_title("罗德里 /99编")
+    assert identity.print_run == "99"
+    assert identity.serial == ""
+    assert "罗德里" in identity.players or identity.player_query == "罗德里"
+
+    solo = parse_identity_from_auction_title("坎塞洛 94编")
+    assert solo.print_run == "94"
+    assert "坎塞洛" in solo.players or solo.player_query == "坎塞洛"
+
+
 def test_build_content_no_dashes_when_parsed():
     title = "2025 Topps 欧冠 20/99 银折物料签字 安东尼"
     identity = parse_identity_from_auction_title(title)

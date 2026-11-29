@@ -60,15 +60,11 @@ def print_run_label(identity: CardIdentity) -> str:
     if identity.print_run:
         run = str(identity.print_run).strip().replace("编", "")
         return f"/{run}" if run else ""
+    # Legacy only: "a/b" still in serial with no print_run field
     serial = (identity.serial or "").strip().replace("编", "")
-    if not serial:
-        return ""
     if "/" in serial:
         right = serial.split("/")[-1].strip().replace("编", "")
         return f"/{right}" if right else ""
-    if serial.isdigit():
-        # Slash-only parse stores volume in serial (e.g. /199编 → serial=199)
-        return f"/{serial}"
     return ""
 
 

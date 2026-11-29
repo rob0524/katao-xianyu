@@ -313,9 +313,9 @@ def _is_blocked_player_token(name: str) -> bool:
         "特卡",
     }:
         return True
-    # Compound leftovers like 俱乐部历史签 / 已拍多图看
+    # Long compound leftovers only (avoid short substring false positives)
     for noise in _PLAYER_NOISE_CN:
-        if len(noise) >= 2 and noise in raw:
+        if len(noise) >= 4 and noise in raw and noise != raw:
             return True
     lower = raw.lower()
     if lower in _EN_BRAND_BLOCK:
@@ -383,7 +383,8 @@ def parse_identity_from_auction_title(title: str) -> CardIdentity:
     attribute_form, signed, parallels, text = _take_attributes(text)
     # Only extract player tokens when the title already looks structured.
     # Avoid treating arbitrary Chinese phrases as player names.
-    if year or brand or series or serial or attribute_form:
+    # Include print_run: slash/solo forms (/99编, 94编) leave serial empty.
+    if year or brand or series or serial or print_run or attribute_form:
         players, _rest = _take_players(text)
     else:
         players = ()
@@ -418,6 +419,7 @@ def identity_is_empty(identity: CardIdentity) -> bool:
             identity.players,
             identity.player_query,
             identity.serial,
+            identity.print_run,
         ]
     )
 
