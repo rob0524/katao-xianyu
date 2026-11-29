@@ -6,7 +6,10 @@ import numpy as np
 from katao_xianyu.infrastructure.card_cropper import (
     OpenCvCardCropper,
     detect_and_crop_card,
+    watermark_white_ratio,
 )
+
+_FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "enzo_bajiao_watermark.jpg"
 
 
 def _synthetic_card_scene(width: int = 800, height: int = 1000) -> np.ndarray:
@@ -21,6 +24,8 @@ def _synthetic_card_scene(width: int = 800, height: int = 1000) -> np.ndarray:
     x0, y0, x1, y1 = 180, 160, 620, 860
     cv2.rectangle(img, (x0, y0), (x1, y1), (240, 240, 240), -1)
     cv2.rectangle(img, (x0, y0), (x1, y1), (10, 10, 10), 4)
+    # colorful interior so saturation projection can lock on
+    cv2.rectangle(img, (x0 + 20, y0 + 20), (x1 - 20, y1 - 20), (40, 90, 220), -1)
     cv2.putText(
         img, "CARD", (300, 520), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (30, 30, 30), 3
     )
@@ -35,6 +40,24 @@ def test_detect_and_crop_keeps_card_drops_banner():
     assert cw > 300
     # Cropped height should be smaller than full scene (banner removed)
     assert ch < scene.shape[0] * 0.95
+
+
+def test_enzo_fixture_drops_bajiao_watermark_strip():
+    """§9 regression: seller logo 「拔脚怒射」 must not remain in the crop."""
+    assert _FIXTURE.is_file(), f"missing fixture {_FIXTURE}"
+    image = cv2.imread(str(_FIXTURE))
+    assert image is not None
+    assert image.shape[0] == 1024 and image.shape[1] == 1024
+    assert watermark_white_ratio(image) > 0.15
+
+    cropped = detect_and_crop_card(image)
+    ch, cw = cropped.shape[:2]
+    assert ch < image.shape[0] * 0.85
+    assert cw < image.shape[1] * 0.85
+    aspect = cw / float(ch)
+    assert 0.55 <= aspect <= 0.90  # portrait card ≈ 0.71
+    # Heuristic stand-in for OCR: watermark white ink gone from lower band
+    assert watermark_white_ratio(cropped) < 0.12
 
 
 def test_opencv_cropper_writes_cache(tmp_path: Path, monkeypatch):

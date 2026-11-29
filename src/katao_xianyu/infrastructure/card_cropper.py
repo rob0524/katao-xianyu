@@ -1,3 +1,5 @@
+"""Card-face crop: drop seller edge watermarks; keep only the trading-card rectangle."""
+
 from __future__ import annotations
 
 import logging
@@ -8,6 +10,12 @@ import numpy as np
 import requests
 
 log = logging.getLogger(__name__)
+
+# Standard sports card ≈ 2.5" × 3.5" (portrait width/height).
+_CARD_ASPECT = 2.5 / 3.5  # ≈ 0.714
+_ASPECT_TOL = 0.22
+# Bottom strip bright low-sat ink → seller logo like 「拔脚怒射」.
+_WATERMARK_WHITE_RATIO_MAX = 0.12
 
 
 class CardCropError(RuntimeError):
@@ -55,21 +63,140 @@ def _axis_aligned_crop(image: np.ndarray, contour: np.ndarray) -> np.ndarray:
     return image[y0:y1, x0:x1]
 
 
-def detect_and_crop_card(image_bgr: np.ndarray) -> np.ndarray:
-    """Detect the dominant card rectangle and return a cropped BGR image."""
-    if image_bgr is None or image_bgr.size == 0:
-        raise CardCropError("empty image")
+def _aspect_ok(width: float, height: float) -> bool:
+    if height <= 1 or width <= 1:
+        return False
+    aspect = width / height
+    portrait = abs(aspect - _CARD_ASPECT) <= _ASPECT_TOL
+    landscape = abs(aspect - (1.0 / _CARD_ASPECT)) <= _ASPECT_TOL * (1.0 / _CARD_ASPECT)
+    return portrait or landscape
 
+
+def _aspect_score(width: float, height: float) -> float:
+    """0 = perfect card ratio; lower is better."""
+    if height <= 1 or width <= 1:
+        return 9.0
+    aspect = width / float(height)
+    return min(abs(aspect - _CARD_ASPECT), abs(aspect - (1.0 / _CARD_ASPECT)))
+
+
+def _normalize_card_orientation(crop: np.ndarray) -> np.ndarray:
+    """Portrait cards photographed on their side → rotate to portrait."""
+    h, w = crop.shape[:2]
+    if w <= h * 1.12:
+        return crop
+    # Landscape box: assume sideways portrait card (soccer cards are usually tall).
+    return cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
+
+
+def _trim_to_card_aspect(crop: np.ndarray) -> np.ndarray:
+    """Center-trim excess strip (often a watermark band) toward 2.5:3.5."""
+    h, w = crop.shape[:2]
+    if h < 32 or w < 32:
+        return crop
+    aspect = w / float(h)
+    target = _CARD_ASPECT
+    if abs(aspect - target) < 0.04:
+        return crop
+    if aspect < target:
+        # Too tall → drop rows from the end with less color energy (watermark side).
+        new_h = max(32, int(round(w / target)))
+        if new_h >= h:
+            return crop
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        sat = hsv[:, :, 1].astype(np.float32)
+        row_energy = sat.mean(axis=1)
+        # Sliding window of height new_h: keep the most saturated band.
+        best_y, best_score = 0, -1.0
+        for y0 in range(0, h - new_h + 1, max(1, (h - new_h) // 40 or 1)):
+            score = float(row_energy[y0 : y0 + new_h].mean())
+            if score > best_score:
+                best_score = score
+                best_y = y0
+        return crop[best_y : best_y + new_h, :]
+    # Too wide → trim columns similarly.
+    new_w = max(32, int(round(h * target)))
+    if new_w >= w:
+        return crop
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    sat = hsv[:, :, 1].astype(np.float32)
+    col_energy = sat.mean(axis=0)
+    best_x, best_score = 0, -1.0
+    step = max(1, (w - new_w) // 40 or 1)
+    for x0 in range(0, w - new_w + 1, step):
+        score = float(col_energy[x0 : x0 + new_w].mean())
+        if score > best_score:
+            best_score = score
+            best_x = x0
+    return crop[:, best_x : best_x + new_w]
+
+
+def watermark_white_ratio(image_bgr: np.ndarray, *, y0_frac: float = 0.72) -> float:
+    """Fraction of bright low-sat pixels in the lower band (seller logo heuristic)."""
+    if image_bgr is None or image_bgr.size == 0:
+        return 1.0
+    h = image_bgr.shape[0]
+    bottom = image_bgr[int(h * y0_frac) :, :]
+    if bottom.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(bottom, cv2.COLOR_BGR2HSV)
+    white = (hsv[:, :, 2] > 190) & (hsv[:, :, 1] < 50)
+    return float(white.mean())
+
+
+def _crop_via_saturation_projection(image_bgr: np.ndarray) -> np.ndarray | None:
+    """Colorful card on dark mat: project saturation energy to a tight bbox."""
+    h, w = image_bgr.shape[:2]
+    hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
+    sat = hsv[:, :, 1].astype(np.float32) / 255.0
+    val = hsv[:, :, 2].astype(np.float32)
+    # Down-weight near-black mat and bright low-sat watermark ink.
+    score = sat * np.clip((val - 30.0) / 200.0, 0.0, 1.0)
+    score *= np.clip(1.0 - ((val > 170) & (hsv[:, :, 1] < 55)).astype(np.float32), 0.25, 1.0)
+
+    def _span(energy: np.ndarray, thr_frac: float) -> tuple[int, int] | None:
+        if energy.size == 0 or float(energy.max()) < 1e-6:
+            return None
+        kernel = max(9, energy.size // 64 | 1)
+        smooth = np.convolve(energy, np.ones(kernel) / kernel, mode="same")
+        thr = max(0.03, float(smooth.max()) * thr_frac)
+        on = np.where(smooth >= thr)[0]
+        if on.size < 8:
+            return None
+        return int(on[0]), int(on[-1]) + 1
+
+    row_span = _span(score.mean(axis=1), 0.35)
+    col_span = _span(score.mean(axis=0), 0.35)
+    if row_span is None or col_span is None:
+        return None
+    y0, y1 = row_span
+    x0, x1 = col_span
+    bw, bh = x1 - x0, y1 - y0
+    area_ratio = (bw * bh) / float(h * w)
+    if area_ratio < 0.08 or area_ratio > 0.85:
+        return None
+    if not _aspect_ok(bw, bh) and _aspect_score(bw, bh) > 0.35:
+        # Still accept if close after trim
+        if _aspect_score(bw, bh) > 0.55:
+            return None
+    pad = 4
+    x0 = max(0, x0 - pad)
+    y0 = max(0, y0 - pad)
+    x1 = min(w, x1 + pad)
+    y1 = min(h, y1 + pad)
+    return image_bgr[y0:y1, x0:x1]
+
+
+def _crop_via_edges(image_bgr: np.ndarray) -> np.ndarray | None:
     h, w = image_bgr.shape[:2]
     area_img = float(h * w)
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blur, 50, 150)
     edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
-
     contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
-        raise CardCropError("no contours found")
+        return None
 
     center = np.array([w / 2.0, h / 2.0])
     candidates: list[tuple[float, np.ndarray, bool]] = []
@@ -77,16 +204,15 @@ def detect_and_crop_card(image_bgr: np.ndarray) -> np.ndarray:
     for contour in contours:
         area = cv2.contourArea(contour)
         ratio = area / area_img
-        if ratio < 0.15 or ratio > 0.95:
+        # Reject near-full-frame blobs (card+watermark fused).
+        if ratio < 0.12 or ratio > 0.72:
             continue
         peri = cv2.arcLength(contour, True)
         approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
         x, y, bw, bh = cv2.boundingRect(contour)
         if bw < 1 or bh < 1:
             continue
-        aspect = bw / float(bh)
-        # Trading cards ~2.5x3.5 → ~0.71; allow graded slabs / slight tilt
-        if aspect < 0.45 or aspect > 1.35:
+        if not _aspect_ok(bw, bh):
             continue
         m = cv2.moments(contour)
         if m["m00"] == 0:
@@ -94,34 +220,63 @@ def detect_and_crop_card(image_bgr: np.ndarray) -> np.ndarray:
         cx = m["m10"] / m["m00"]
         cy = m["m01"] / m["m00"]
         dist = np.linalg.norm(np.array([cx, cy]) - center) / max(w, h)
-        # Prefer larger, more centered cards
-        score = ratio - 0.35 * dist
+        aspect_pen = _aspect_score(bw, bh)
+        score = ratio - 0.35 * dist - 0.8 * aspect_pen
         is_quad = len(approx) == 4 and cv2.isContourConvex(approx)
-        candidates.append((score, contour if not is_quad else approx, is_quad))
+        if is_quad:
+            score += 0.08
+        candidates.append((score, approx if is_quad else contour, is_quad))
 
     if not candidates:
-        # Fallback: largest contour in area band without aspect filter
-        fallback = []
-        for contour in contours:
-            area = cv2.contourArea(contour)
-            ratio = area / area_img
-            if 0.20 <= ratio <= 0.92:
-                fallback.append((area, contour))
-        if not fallback:
-            raise CardCropError("no card-like contour in area band 15%–95%")
-        fallback.sort(key=lambda t: t[0], reverse=True)
-        cropped = _axis_aligned_crop(image_bgr, fallback[0][1])
-    else:
-        candidates.sort(key=lambda t: t[0], reverse=True)
-        _score, shape, is_quad = candidates[0]
-        if is_quad:
-            cropped = _warp_card(image_bgr, shape)
-        else:
-            cropped = _axis_aligned_crop(image_bgr, shape)
+        return None
+    candidates.sort(key=lambda t: t[0], reverse=True)
+    _score, shape, is_quad = candidates[0]
+    if is_quad:
+        return _warp_card(image_bgr, shape)
+    return _axis_aligned_crop(image_bgr, shape)
 
-    if cropped.size == 0 or min(cropped.shape[:2]) < 32:
+
+def detect_and_crop_card(image_bgr: np.ndarray) -> np.ndarray:
+    """Detect the dominant card rectangle and return a cropped BGR image."""
+    if image_bgr is None or image_bgr.size == 0:
+        raise CardCropError("empty image")
+
+    attempts: list[np.ndarray] = []
+    sat_crop = _crop_via_saturation_projection(image_bgr)
+    if sat_crop is not None:
+        attempts.append(sat_crop)
+    edge_crop = _crop_via_edges(image_bgr)
+    if edge_crop is not None:
+        attempts.append(edge_crop)
+
+    if not attempts:
+        raise CardCropError("no card-like contour in area band")
+
+    scored: list[tuple[float, np.ndarray]] = []
+    for raw in attempts:
+        crop = _normalize_card_orientation(raw)
+        crop = _trim_to_card_aspect(crop)
+        if crop.size == 0 or min(crop.shape[:2]) < 32:
+            continue
+        ch, cw = crop.shape[:2]
+        aspect_pen = _aspect_score(cw, ch)
+        wm = watermark_white_ratio(crop)
+        # Prefer card-like aspect and low watermark-white in the lower band.
+        score = -aspect_pen - 2.5 * max(0.0, wm - 0.05)
+        scored.append((score, crop))
+
+    if not scored:
         raise CardCropError("cropped region too small")
-    return cropped
+
+    scored.sort(key=lambda t: t[0], reverse=True)
+    best = scored[0][1]
+    wm = watermark_white_ratio(best)
+    if wm > _WATERMARK_WHITE_RATIO_MAX:
+        raise CardCropError(
+            f"crop still looks watermark-heavy (white_ratio={wm:.3f}); "
+            "re-check source or crop manually"
+        )
+    return best
 
 
 def download_image(url: str, *, timeout: float = 60.0) -> np.ndarray:

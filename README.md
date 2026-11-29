@@ -99,7 +99,7 @@ python -m katao_xianyu create-unpublished --id 153912665 --title-prefix ""
 
 卡淘原图常有「拔脚」等周边水印，**禁止直接当闲鱼主图**。
 
-1. OpenCV 自动检出卡面矩形并裁切 → `state/crops/{id}.jpg`  
+1. OpenCV 检出卡面（饱和度投影 + 轮廓，按约 2.5:3.5 收紧；横放转正）→ `state/crops/{id}.jpg`。底部「拔脚」类白字水印会尽量裁掉；裁后仍过重则报错不上传。已有缓存需 `--force` / `--force-crop` 才重裁。  
 2. 上传到 S3 兼容对象存储（`IMAGE_OSS_*`）得到公网 URL  
 3. `create-unpublished` **只**用裁切后的公网 URL；未配置 OSS 或裁切失败则报错，不回退原图  
 
