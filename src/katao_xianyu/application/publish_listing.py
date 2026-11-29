@@ -105,8 +105,18 @@ def _extract_product_id(response: Any) -> str:
     return ""
 
 
+def _response_ok(raw: Any) -> tuple[bool, str]:
+    if not isinstance(raw, dict):
+        return False, f"unexpected response type: {type(raw).__name__}"
+    code_ok = raw.get("code") in (0, "0")
+    msg = str(raw.get("msg") or "")
+    if code_ok:
+        return True, msg
+    return False, msg or str(raw)
+
+
 class PublishListing:
-    """Create product via Goofish. Caller controls whether to later publish/shelf."""
+    """Create product via Goofish, optionally shelf immediately (product_publish)."""
 
     def __init__(
         self,
@@ -124,6 +134,7 @@ class PublishListing:
         *,
         title_prefix: str = "",
         force: bool = False,
+        publish_now: bool = True,
     ) -> PublishResult:
         if not force and self._state.is_listed(draft.external_id):
             existing = self._state.get(draft.external_id)
@@ -149,38 +160,11 @@ class PublishListing:
             self._state.upsert(record)
             return PublishResult(ok=False, record=record, raw_response=None)
 
-        if not isinstance(raw, dict):
-            record = PublishRecord(
-                external_id=draft.external_id,
-                status=PublishStatus.PUBLISH_FAILED,
-                source_task=draft.source_task,
-                title=draft.title,
-                price_fen=draft.price_fen,
-                error=f"unexpected response type: {type(raw).__name__}",
-                updated_at=_now_iso(),
-            )
-            self._state.upsert(record)
-            return PublishResult(ok=False, record=record, raw_response=raw)
-
-        msg = str(raw.get("msg") or "")
-        code_ok = raw.get("code") in (0, "0")
-        product_id = _extract_product_id(raw)
-        ok = code_ok and bool(product_id)
-
-        if ok:
-            record = PublishRecord(
-                external_id=draft.external_id,
-                status=PublishStatus.LISTED,
-                source_task=draft.source_task,
-                goofish_product_id=product_id,
-                title=draft.title,
-                price_fen=draft.price_fen,
-                error="",
-                updated_at=_now_iso(),
-            )
-        else:
-            error = msg or str(raw)
-            if code_ok and not product_id:
+        create_ok, create_msg = _response_ok(raw)
+        product_id = _extract_product_id(raw) if create_ok else ""
+        if not (create_ok and product_id):
+            error = create_msg or str(raw)
+            if create_ok and not product_id:
                 error = "success code but missing product id in response"
             record = PublishRecord(
                 external_id=draft.external_id,
@@ -191,5 +175,75 @@ class PublishListing:
                 error=error,
                 updated_at=_now_iso(),
             )
+            self._state.upsert(record)
+            return PublishResult(ok=False, record=record, raw_response=raw)
+
+        if not publish_now:
+            # Created only → stays in 闲管家「待发布」until product_publish.
+            record = PublishRecord(
+                external_id=draft.external_id,
+                status=PublishStatus.CONFIRMED,
+                source_task=draft.source_task,
+                goofish_product_id=product_id,
+                title=draft.title,
+                price_fen=draft.price_fen,
+                error="",
+                updated_at=_now_iso(),
+            )
+            self._state.upsert(record)
+            return PublishResult(ok=True, record=record, raw_response=raw)
+
+        try:
+            pub_raw = self._goofish.publish_product(
+                product_id=product_id,
+                user_names=[self._shop.user_name],
+            )
+        except Exception as exc:  # noqa: BLE001
+            record = PublishRecord(
+                external_id=draft.external_id,
+                status=PublishStatus.PUBLISH_FAILED,
+                source_task=draft.source_task,
+                goofish_product_id=product_id,
+                title=draft.title,
+                price_fen=draft.price_fen,
+                error=f"created ok but publish failed: {exc}",
+                updated_at=_now_iso(),
+            )
+            self._state.upsert(record)
+            return PublishResult(ok=False, record=record, raw_response={"create": raw})
+
+        pub_ok, pub_msg = _response_ok(pub_raw)
+        if not pub_ok:
+            record = PublishRecord(
+                external_id=draft.external_id,
+                status=PublishStatus.PUBLISH_FAILED,
+                source_task=draft.source_task,
+                goofish_product_id=product_id,
+                title=draft.title,
+                price_fen=draft.price_fen,
+                error=f"created ok but publish failed: {pub_msg}",
+                updated_at=_now_iso(),
+            )
+            self._state.upsert(record)
+            return PublishResult(
+                ok=False,
+                record=record,
+                raw_response={"create": raw, "publish": pub_raw},
+            )
+
+        record = PublishRecord(
+            external_id=draft.external_id,
+            status=PublishStatus.LISTED,
+            source_task=draft.source_task,
+            goofish_product_id=product_id,
+            title=draft.title,
+            price_fen=draft.price_fen,
+            error="",
+            updated_at=_now_iso(),
+        )
         self._state.upsert(record)
-        return PublishResult(ok=ok, record=record, raw_response=raw)
+        return PublishResult(
+            ok=True,
+            record=record,
+            raw_response={"create": raw, "publish": pub_raw},
+        )

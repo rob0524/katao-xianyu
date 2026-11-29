@@ -21,6 +21,7 @@ from katao_xianyu.application.prepare_listing_image import (
 from katao_xianyu.application.probe_shop import ProbeShop
 from katao_xianyu.application.publish_listing import PublishListing
 from katao_xianyu.application.write_wall_draft import WallDraftWriter
+from katao_xianyu.domain.models import PublishStatus
 from katao_xianyu.infrastructure.card_cropper import OpenCvCardCropper
 from katao_xianyu.infrastructure.cardhobby_item_page import CardHobbyItemPageClient
 from katao_xianyu.infrastructure.json_listing_drafts import JsonListingDraftsStore
@@ -346,12 +347,22 @@ def cmd_create_unpublished(args: argparse.Namespace, settings: Settings) -> int:
 
     # Wall / production must pass --title-prefix "" ; default keeps [测试] safety prefix.
     prefix = args.title_prefix if args.title_prefix is not None else "[测试]"
+    publish_now = not bool(getattr(args, "no_publish", False))
     publisher = PublishListing(gateway, state, settings.shop)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        result = publisher.execute(draft, title_prefix=prefix, force=args.force)
+        result = publisher.execute(
+            draft,
+            title_prefix=prefix,
+            force=args.force,
+            publish_now=publish_now,
+        )
 
-    listed_at = _now_iso() if result.ok else None
+    listed_at = (
+        _now_iso()
+        if result.ok and result.record.status == PublishStatus.LISTED
+        else None
+    )
     wall_row = _write_wall_after_draft(
         settings,
         wins,
@@ -370,6 +381,7 @@ def cmd_create_unpublished(args: argparse.Namespace, settings: Settings) -> int:
             "external_id": result.record.external_id,
             "status": result.record.status.value,
             "goofish_product_id": result.record.goofish_product_id,
+            "publish_now": publish_now,
             "error": result.record.error,
             "title": result.record.title,
             "price_fen": result.record.price_fen,
@@ -377,8 +389,10 @@ def cmd_create_unpublished(args: argparse.Namespace, settings: Settings) -> int:
             "crop_local_path": str(prepared.local_path),
             "wall_draft": wall_row,
             "note": (
-                "Uses create_product with cropped card-face image only. "
-                'For production listings pass --title-prefix "".'
+                "create_product then product_publish (直接上架). "
+                "Use --no-publish to leave in 待发布. "
+                'For production listings pass --title-prefix "". '
+                "Goofish publish is async; App 可见性可能稍有延迟。"
             ),
         }
     )
@@ -472,7 +486,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     create = sub.add_parser(
         "create-unpublished",
-        help="Crop+upload then create product (never uses watermarked source URL)",
+        help="Crop+upload, create product, then publish to Xianyu (default)",
     )
     create.add_argument("--id", required=True, help="CardHobby item id")
     create.add_argument("--title", default=None, help="Override generated title")
@@ -486,6 +500,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--title-prefix",
         default="[测试]",
         help='Prefix for safety; pass "" for production wall listings',
+    )
+    create.add_argument(
+        "--no-publish",
+        action="store_true",
+        help="Only create in 闲管家待发布; skip product_publish",
     )
     create.add_argument(
         "--force",

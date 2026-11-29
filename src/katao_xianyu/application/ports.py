@@ -38,6 +38,16 @@ class GoofishPort(Protocol):
     def create_product(self, product_data: dict[str, Any]) -> Any:
         ...
 
+    def publish_product(
+        self,
+        *,
+        product_id: str | int,
+        user_names: list[str],
+        specify_publish_time: str | None = None,
+        notify_url: str | None = None,
+    ) -> Any:
+        """Shelf product to Xianyu (async on Goofish side)."""
+
 
 class CardCropper(Protocol):
     def crop_to_file(self, *, source_url: str, external_id: str) -> Path:

@@ -21,9 +21,11 @@ class _FakeState:
 
 
 class _FakeGoofish:
-    def __init__(self, response):
-        self.response = response
-        self.calls = []
+    def __init__(self, create_response, publish_response=None):
+        self.create_response = create_response
+        self.publish_response = publish_response or {"code": 0, "msg": "OK", "data": {}}
+        self.create_calls = []
+        self.publish_calls = []
 
     def get_authorize_list(self):
         return {}
@@ -32,8 +34,19 @@ class _FakeGoofish:
         return {}
 
     def create_product(self, product_data):
-        self.calls.append(product_data)
-        return self.response
+        self.create_calls.append(product_data)
+        return self.create_response
+
+    def publish_product(self, *, product_id, user_names, specify_publish_time=None, notify_url=None):
+        self.publish_calls.append(
+            {
+                "product_id": product_id,
+                "user_names": list(user_names),
+                "specify_publish_time": specify_publish_time,
+                "notify_url": notify_url,
+            }
+        )
+        return self.publish_response
 
 
 def _draft() -> ListingDraft:
@@ -42,7 +55,7 @@ def _draft() -> ListingDraft:
         source_task="t",
         title="Hello",
         content="desc here ok",
-        image_urls=("https://images.cardhobby.com/a.jpg",),
+        image_urls=("https://cdn.example.com/crops/1.jpg",),
         price_fen=1000,
         cost_fen=800,
         auction_title="auction",
@@ -62,13 +75,32 @@ def _shop() -> ShopPublishConfig:
     )
 
 
-def test_publish_success_requires_product_id():
+def test_publish_success_creates_then_shelves():
     state = _FakeState()
     gf = _FakeGoofish({"code": 0, "msg": "OK", "data": {"product_id": "pid-9"}})
     result = PublishListing(gf, state, _shop()).execute(_draft())
     assert result.ok
     assert result.record.status == PublishStatus.LISTED
     assert result.record.goofish_product_id == "pid-9"
+    assert len(gf.create_calls) == 1
+    assert gf.publish_calls == [
+        {
+            "product_id": "pid-9",
+            "user_names": ["shop"],
+            "specify_publish_time": None,
+            "notify_url": None,
+        }
+    ]
+
+
+def test_no_publish_leaves_confirmed_pending_shelf():
+    state = _FakeState()
+    gf = _FakeGoofish({"code": 0, "msg": "OK", "data": {"product_id": "pid-9"}})
+    result = PublishListing(gf, state, _shop()).execute(_draft(), publish_now=False)
+    assert result.ok
+    assert result.record.status == PublishStatus.CONFIRMED
+    assert result.record.goofish_product_id == "pid-9"
+    assert gf.publish_calls == []
 
 
 def test_publish_stringish_error_dict_not_listed():
@@ -77,6 +109,7 @@ def test_publish_stringish_error_dict_not_listed():
     result = PublishListing(gf, state, _shop()).execute(_draft())
     assert not result.ok
     assert result.record.status == PublishStatus.PUBLISH_FAILED
+    assert gf.publish_calls == []
 
 
 def test_publish_code_ok_without_id_fails():
@@ -85,3 +118,16 @@ def test_publish_code_ok_without_id_fails():
     result = PublishListing(gf, state, _shop()).execute(_draft())
     assert not result.ok
     assert result.record.status == PublishStatus.PUBLISH_FAILED
+
+
+def test_create_ok_but_publish_fails_keeps_product_id():
+    state = _FakeState()
+    gf = _FakeGoofish(
+        {"code": 0, "msg": "OK", "data": {"product_id": "pid-9"}},
+        publish_response={"code": 500, "msg": "shelf denied"},
+    )
+    result = PublishListing(gf, state, _shop()).execute(_draft())
+    assert not result.ok
+    assert result.record.status == PublishStatus.PUBLISH_FAILED
+    assert result.record.goofish_product_id == "pid-9"
+    assert "shelf denied" in result.record.error

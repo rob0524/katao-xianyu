@@ -69,6 +69,22 @@ class GoofishGateway:
         raw = self._client.good.create_product(product_data=product_data)
         return normalize_goofish_response(raw)
 
+    def publish_product(
+        self,
+        *,
+        product_id: str | int,
+        user_names: list[str],
+        specify_publish_time: str | None = None,
+        notify_url: str | None = None,
+    ) -> Any:
+        raw = self._client.good.product_publish(
+            product_id=int(product_id),
+            user_name=list(user_names),
+            specify_publish_time=specify_publish_time,
+            notify_url=notify_url,
+        )
+        return normalize_goofish_response(raw)
+
     def edit_product(self, product_data: dict[str, Any]) -> Any:
         raw = self._client.good.product_edit(product_data=product_data)
         return normalize_goofish_response(raw)

@@ -67,8 +67,9 @@ python -m katao_xianyu create-unpublished --id <itemId> --title-prefix ""
 
 - 正式上架必须传 `--title-prefix ""`；默认仍加 `[测试]`。  
 - 命令只输出**结构化 JSON**（成功/失败、闲鱼商品 ID、wall_draft），不回显 SDK 原始 stdout（避免 token 泄露）。  
-- 流程：裁图上传 → `create_product` → 写 `listing-state.json` 防重，并更新 `listing-drafts.json`。  
-- 建完后商品在闲鱼侧具体是草稿还是直接可售，以一次 `[测试]` 试单为准；结论部署后写进验收报告。代码路径上只有 `create-unpublished` 一个建商品命令（没有单独的 Phase 1「确认后上架」命令）。
+- 流程：裁图上传 → `create_product` → **`product_publish` 直接上架** → 写 `listing-state.json` 防重，并更新 `listing-drafts.json`。  
+- 只要建到闲管家「待发布」、不上架：加 `--no-publish`。  
+- Goofish 上架接口是异步的，App / 闲鱼侧可见可能稍有延迟。
 
 ## 快速开始
 
