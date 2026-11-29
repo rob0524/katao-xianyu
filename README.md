@@ -1,8 +1,8 @@
 # katao-xianyu
 
-把 **xianyujianlou LIVE 中标** 通过闲管家官方 API 上架到闲鱼。
+把 **xianyujianlou / katao-bid LIVE 中标** 通过闲管家官方 API 上架到闲鱼，并把可上架信息回写给 **muse 墙**。
 
-竞拍仓已有标题素材、卡淘 CDN 图片、`identity` 结构化字段。本项目**不建 PostgreSQL**，只做：组装草稿（**重写标题/描述**）→ 人工确认 → API 创建商品。
+本项目**不建 PostgreSQL**。当前结算侧经常没有 `runs/*/list.json`，`live-summary` 里的 `source_image_url` / `identity` 也常为空，但 **`auction_title` 文本是全的**。饲料在本仓内补齐：标题解析 identity + 卡淘商品页 `jqimg` 取主图。
 
 ## 分层架构
 
@@ -10,20 +10,64 @@
 
 ```text
 src/katao_xianyu/
-  domain/           # 实体、标题/定价纯函数（无 I/O）
+  domain/           # 实体、标题/定价/标题解析纯函数（无 I/O）
   application/      # 用例 + ports（Protocol）
-  infrastructure/   # LIVE JSON、listing-state.json、Goofish SDK、.env
+  infrastructure/   # LIVE JSON、卡淘商品页、listing-*.json、Goofish SDK、.env
   interfaces/       # CLI 组合根（日后可加 HTTP）
 ```
 
 | 层 | 职责 |
 | --- | --- |
-| domain | `WonCard` / `ListingDraft`；`build_title` / `build_content` / `suggest_price_fen` |
-| application | `ListPendingWins` / `BuildDraft` / `PrepareListingImage` / `PublishListing` / `ProbeShop` |
-| infrastructure | `LiveJsonWinSource` / `OpenCvCardCropper` / `S3CompatibleImageHost` / `GoofishGateway` / `Settings` |
+| domain | `WonCard` / `ListingDraft`；`build_title` / `build_content` / `suggest_price_fen` / `parse_identity_from_auction_title` |
+| application | `ListPendingWins` / `BuildDraft` / `PrepareListingImage` / `PublishListing` / `ProbeShop` / `WallDraftWriter` |
+| infrastructure | `LiveJsonWinSource` / `CardHobbyItemPageClient` / `OpenCvCardCropper` / `JsonListingDraftsStore` / `GoofishGateway` |
 | interfaces | `cli.py`：装依赖、调用例 |
 
 禁止：`domain` 读文件或调 HTTP；`interfaces` 直接拼业务规则或直接 import `goofish_api`。
+
+## 饲料来源（muse 墙依赖这些）
+
+1. **identity**：优先 `runs/*/list.json`（若存在）；否则从 `auction_title` 解析 year/brand/series/player/编号/签字物料。解析不到的字段留空，不编造。  
+2. **图片**：优先 summary/list 已有 image；否则抓取 `https://www.cardhobby.com.cn/market/item/{id}` 的 `jqimg` 主图（墙补图同款路径）。再经 OpenCV 裁切去周边水印。  
+3. **回写文件**：`state/listing-drafts.json`（与防重用的 `listing-state.json` 分开）。`draft` / `prepare-image` / `create-unpublished` 成功后自动 upsert；也可用 `sync-wall-drafts` 全量重建。
+
+`listing-drafts.json` 字段：
+
+```json
+{
+  "version": 1,
+  "updated_at": "2026-11-29T10:00:00+08:00",
+  "drafts": [
+    {
+      "item_id": "153912665",
+      "batch": "BAJIAO57",
+      "title": "…",
+      "content": "…",
+      "deal_price_yuan": 292.0,
+      "xianyu_price_yuan": 438.0,
+      "image_url": "https://…",
+      "crop_path": "state/crops/153912665.jpg",
+      "status": "ready",
+      "goofish_product_id": null,
+      "listed_at": null
+    }
+  ]
+}
+```
+
+`status`：`draft`（缺图或缺身份，带 `missing`）/ `ready` / `listed` / `failed`（带 `error`）。  
+闲鱼价 = 成交价 × `PRICE_MARKUP_RATIO`（现网已是 1.5），取整沿用 `suggest_price_fen`。
+
+## 上架调用口径（给墙）
+
+```bash
+python -m katao_xianyu create-unpublished --id <itemId> --title-prefix ""
+```
+
+- 正式上架必须传 `--title-prefix ""`；默认仍加 `[测试]`。  
+- 命令只输出**结构化 JSON**（成功/失败、闲鱼商品 ID、wall_draft），不回显 SDK 原始 stdout（避免 token 泄露）。  
+- 流程：裁图上传 → `create_product` → 写 `listing-state.json` 防重，并更新 `listing-drafts.json`。  
+- 建完后商品在闲鱼侧具体是草稿还是直接可售，以一次 `[测试]` 试单为准；结论部署后写进验收报告。代码路径上只有 `create-unpublished` 一个建商品命令（没有单独的 Phase 1「确认后上架」命令）。
 
 ## 快速开始
 
@@ -38,14 +82,14 @@ copy .env.example .env
 
 ```powershell
 python -m katao_xianyu probe
-python -m katao_xianyu probe --categories --sp-biz-type 28
 python -m katao_xianyu list-wins
-python -m katao_xianyu draft --id 153282293
-# 卡面裁切（去掉周边卖家水印）；先看本地 crops
-python -m katao_xianyu prepare-image --id 145561105 --force
-# 配置 IMAGE_OSS_* 后上传，再创建
-python -m katao_xianyu prepare-image --id 145561105 --upload
-python -m katao_xianyu create-unpublished --id 145561105
+python -m katao_xianyu draft --id 153912665
+python -m katao_xianyu prepare-image --id 153912665 --force
+python -m katao_xianyu sync-wall-drafts
+# 配置 IMAGE_OSS_* 后：
+python -m katao_xianyu prepare-image --id 153912665 --upload
+# 正式上架（墙侧）：
+python -m katao_xianyu create-unpublished --id 153912665 --title-prefix ""
 ```
 
 ## 商品图（卡面裁切）
@@ -56,16 +100,19 @@ python -m katao_xianyu create-unpublished --id 145561105
 2. 上传到 S3 兼容对象存储（`IMAGE_OSS_*`）得到公网 URL  
 3. `create-unpublished` **只**用裁切后的公网 URL；未配置 OSS 或裁切失败则报错，不回退原图  
 
-局限：水印若盖在**卡面正中**，裁切去不掉，需以后实拍或 AI。
+局限：水印若盖在**卡面正中**，裁切去不掉，需留空标注，不要硬编一张图。
 
 ## 配置
 
 见 [.env.example](.env.example)。密钥只放本地 `.env`，不要提交。
 
 - `XIANYUJIANLOU_RESULTS_DIR`：含 `*-LIVE/live-summary.json`
-- `XIANYUJIANLOU_RUNS_DIR`：含 `*/list.json`（补 image / identity）
+- `XIANYUJIANLOU_RUNS_DIR`：可选；有 `*/list.json` 时优先补 image / identity
+- `LISTING_DRAFTS_PATH`：默认 `state/listing-drafts.json`（墙读这个）
+- `LISTING_STATE_PATH`：默认 `state/listing-state.json`（防重）
 - `GOOFISH_CHANNEL_CAT_ID` / `GOOFISH_SP_BIZ_TYPE`：Phase 0 `probe --categories` 后写入
 - `IMAGE_OSS_*`：裁切图公网托管（发布前必填）
+- `PRICE_MARKUP_RATIO`：现网 1.5，不要随便改
 
 ## 测试
 
@@ -75,6 +122,6 @@ pytest
 
 ## 阶段
 
-1. Phase 0：`probe` + 类目冻结 + 卡面裁切 + `create-unpublished`  
-2. Phase 1：确认后正式上架 + state 防重  
+1. Phase 0：`probe` + 类目冻结 + 饲料补齐 + 卡面裁切 + `create-unpublished` + 墙回写  
+2. 墙按钮调 `create-unpublished --title-prefix ""`；防重靠 `listing-state.json`  
 3. 后续：订单同步、标题增强

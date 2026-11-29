@@ -2,12 +2,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from katao_xianyu.application.ports import CardCropper, ImageHost, WinSource
 
 
 class ImagePrepareError(ValueError):
     """Crop or host failed; callers must not fall back to watermarked source URL."""
+
+
+class ItemImageResolver(Protocol):
+    def fetch_main_image_url(self, item_id: str) -> str:
+        """Return CardHobby main image URL (jqimg) or raise/return empty."""
 
 
 @dataclass(frozen=True)
@@ -28,11 +34,13 @@ class PrepareListingImage:
         host: ImageHost,
         *,
         key_prefix: str = "katao-xianyu/crops/",
+        item_images: ItemImageResolver | None = None,
     ) -> None:
         self._wins = wins
         self._cropper = cropper
         self._host = host
         self._key_prefix = key_prefix.rstrip("/") + "/"
+        self._item_images = item_images
 
     def execute(
         self,
@@ -47,6 +55,13 @@ class PrepareListingImage:
             if card is None:
                 raise KeyError(f"win not found: {external_id}")
             url = card.source_image_url.strip()
+        if not url and self._item_images is not None:
+            try:
+                url = (self._item_images.fetch_main_image_url(external_id) or "").strip()
+            except Exception as exc:  # noqa: BLE001 — normalize for CLI
+                raise ImagePrepareError(
+                    f"no source image for {external_id}; item page fetch failed: {exc}"
+                ) from exc
         if not url:
             raise ImagePrepareError(f"no source image for {external_id}")
 

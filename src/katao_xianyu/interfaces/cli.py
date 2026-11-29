@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import sys
+from datetime import datetime, timezone
 from typing import Any
 
 from katao_xianyu.application.build_draft import BuildDraft
@@ -13,7 +16,10 @@ from katao_xianyu.application.prepare_listing_image import (
 )
 from katao_xianyu.application.probe_shop import ProbeShop
 from katao_xianyu.application.publish_listing import PublishListing
+from katao_xianyu.application.write_wall_draft import WallDraftWriter
 from katao_xianyu.infrastructure.card_cropper import OpenCvCardCropper
+from katao_xianyu.infrastructure.cardhobby_item_page import CardHobbyItemPageClient
+from katao_xianyu.infrastructure.json_listing_drafts import JsonListingDraftsStore
 from katao_xianyu.infrastructure.json_listing_state import JsonListingStateStore
 from katao_xianyu.infrastructure.live_json_source import LiveJsonWinSource
 from katao_xianyu.infrastructure.oss_image_host import build_image_host
@@ -24,16 +30,32 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
 
 
-def _compose(settings: Settings) -> tuple[LiveJsonWinSource, JsonListingStateStore]:
-    wins = LiveJsonWinSource(settings.results_dir, settings.runs_dir)
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _compose(
+    settings: Settings, *, resolve_missing_images: bool = True
+) -> tuple[LiveJsonWinSource, JsonListingStateStore, CardHobbyItemPageClient]:
+    item_page = CardHobbyItemPageClient()
+    wins = LiveJsonWinSource(
+        settings.results_dir,
+        settings.runs_dir,
+        item_page=item_page,
+        resolve_missing_images=resolve_missing_images,
+    )
     state = JsonListingStateStore(settings.listing_state_path)
-    return wins, state
+    return wins, state, item_page
+
+
+def _wall_writer(settings: Settings) -> WallDraftWriter:
+    return WallDraftWriter(JsonListingDraftsStore(settings.listing_drafts_path))
 
 
 def _compose_image_prep(
     settings: Settings, *, force_crop: bool = False
-) -> tuple[LiveJsonWinSource, PrepareListingImage]:
-    wins = LiveJsonWinSource(settings.results_dir, settings.runs_dir)
+) -> tuple[LiveJsonWinSource, PrepareListingImage, CardHobbyItemPageClient]:
+    wins, _state, item_page = _compose(settings)
     cropper = OpenCvCardCropper(settings.crops_dir, force=force_crop)
     host = build_image_host(settings.image_oss)
     preparer = PrepareListingImage(
@@ -41,8 +63,9 @@ def _compose_image_prep(
         cropper,
         host,
         key_prefix=settings.image_oss_key_prefix,
+        item_images=item_page,
     )
-    return wins, preparer
+    return wins, preparer, item_page
 
 
 def _require_goofish(settings: Settings):
@@ -52,19 +75,54 @@ def _require_goofish(settings: Settings):
         )
     from katao_xianyu.infrastructure.goofish_gateway import GoofishGateway
 
+    # Never enable SDK debug on wall-facing publish path: debug prints can leak tokens.
     return GoofishGateway(
         settings.goofish_app_key,
         settings.goofish_app_secret,
-        debug=settings.goofish_debug,
+        debug=False,
     )
+
+
+def _write_wall_after_draft(
+    settings: Settings,
+    wins: LiveJsonWinSource,
+    *,
+    external_id: str,
+    draft,
+    image_url: str = "",
+    crop_path: str = "",
+    goofish_product_id: str | None = None,
+    listed_at: str | None = None,
+    error: str | None = None,
+) -> dict[str, Any]:
+    card = wins.get_win(external_id)
+    if card is None:
+        raise KeyError(f"win not found: {external_id}")
+    writer = _wall_writer(settings)
+    existing = writer.get_existing(external_id)
+    row = writer.from_parts(
+        card,
+        draft,
+        image_url=image_url,
+        crop_path=crop_path,
+        goofish_product_id=goofish_product_id,
+        listed_at=listed_at,
+        error=error,
+        existing=existing,
+    )
+    writer.upsert_row(row)
+    return row
 
 
 def cmd_probe(args: argparse.Namespace, settings: Settings) -> int:
     gateway = _require_goofish(settings)
-    result = ProbeShop(gateway).execute(
-        list_categories=args.categories,
-        sp_biz_type=args.sp_biz_type or (settings.shop.sp_biz_type or None),
-    )
+    # Swallow SDK stdout noise; only emit structured JSON.
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        result = ProbeShop(gateway).execute(
+            list_categories=args.categories,
+            sp_biz_type=args.sp_biz_type or (settings.shop.sp_biz_type or None),
+        )
     _print_json(
         {
             "authorize_list": result.authorize_list,
@@ -75,7 +133,7 @@ def cmd_probe(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_list_wins(args: argparse.Namespace, settings: Settings) -> int:
-    wins, state = _compose(settings)
+    wins, state, _item_page = _compose(settings)
     rows = ListPendingWins(wins, state).execute(include_listed=args.include_listed)
     payload = []
     for row in rows:
@@ -102,8 +160,9 @@ def cmd_list_wins(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_draft(args: argparse.Namespace, settings: Settings) -> int:
-    wins, _state = _compose(settings)
+    wins, _state, _item_page = _compose(settings)
     draft = BuildDraft(wins, settings.pricing).execute(args.id)
+    wall_row = _write_wall_after_draft(settings, wins, external_id=args.id, draft=draft)
     _print_json(
         {
             "external_id": draft.external_id,
@@ -119,13 +178,15 @@ def cmd_draft(args: argparse.Namespace, settings: Settings) -> int:
             "price_yuan": draft.price_fen / 100,
             "stuff_status": draft.stuff_status,
             "outer_id": draft.outer_id,
+            "wall_draft": wall_row,
+            "listing_drafts_path": str(settings.listing_drafts_path),
         }
     )
     return 0
 
 
 def cmd_prepare_image(args: argparse.Namespace, settings: Settings) -> int:
-    _wins, preparer = _compose_image_prep(settings, force_crop=args.force)
+    wins, preparer, _item_page = _compose_image_prep(settings, force_crop=args.force)
     require_public = bool(args.upload)
     if args.upload and not settings.image_host_ready:
         raise SystemExit(
@@ -135,6 +196,15 @@ def cmd_prepare_image(args: argparse.Namespace, settings: Settings) -> int:
         args.id,
         require_public_url=require_public,
     )
+    draft = BuildDraft(wins, settings.pricing).execute(args.id)
+    wall_row = _write_wall_after_draft(
+        settings,
+        wins,
+        external_id=args.id,
+        draft=draft,
+        image_url=prepared.public_url or "",
+        crop_path=str(prepared.local_path),
+    )
     _print_json(
         {
             "external_id": prepared.external_id,
@@ -142,6 +212,8 @@ def cmd_prepare_image(args: argparse.Namespace, settings: Settings) -> int:
             "local_path": str(prepared.local_path),
             "public_url": prepared.public_url,
             "uploaded": bool(prepared.public_url),
+            "wall_draft": wall_row,
+            "listing_drafts_path": str(settings.listing_drafts_path),
             "note": (
                 "Open local_path to verify crop (seller watermark around edges should be gone). "
                 "Center-of-card watermarks are not removed."
@@ -151,10 +223,56 @@ def cmd_prepare_image(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def cmd_sync_wall_drafts(args: argparse.Namespace, settings: Settings) -> int:
+    """Rebuild state/listing-drafts.json for all current wins (read-only feed writeback)."""
+    wins, state, _item_page = _compose(settings)
+    builder = BuildDraft(wins, settings.pricing)
+    writer = _wall_writer(settings)
+    rows: list[dict[str, Any]] = []
+    for card in wins.list_wins():
+        draft = builder.from_card(card)
+        existing = writer.get_existing(card.external_id)
+        crop_path = ""
+        image_url = ""
+        if existing:
+            crop_path = str(existing.get("crop_path") or "")
+            image_url = str(existing.get("image_url") or "")
+        local_crop = settings.crops_dir / f"{card.external_id}.jpg"
+        if local_crop.is_file() and not crop_path:
+            crop_path = str(local_crop)
+        listed_record = state.get(card.external_id)
+        product_id = None
+        listed_at = None
+        if listed_record and listed_record.goofish_product_id:
+            product_id = listed_record.goofish_product_id
+            listed_at = listed_record.updated_at or _now_iso()
+        row = writer.from_parts(
+            card,
+            draft,
+            image_url=image_url,
+            crop_path=crop_path,
+            goofish_product_id=product_id,
+            listed_at=listed_at,
+            existing=existing,
+        )
+        rows.append(row)
+    payload = writer.store.replace_all(rows)
+    _print_json(
+        {
+            "ok": True,
+            "count": len(rows),
+            "listing_drafts_path": str(settings.listing_drafts_path),
+            "updated_at": payload.get("updated_at"),
+            "drafts": rows,
+        }
+    )
+    return 0
+
+
 def cmd_create_unpublished(args: argparse.Namespace, settings: Settings) -> int:
     """Create product using cropped public image URL only (never raw CardHobby)."""
-    wins, state = _compose(settings)
-    _wins, preparer = _compose_image_prep(settings, force_crop=args.force_crop)
+    wins, state, _item_page = _compose(settings)
+    _wins, preparer, _page = _compose_image_prep(settings, force_crop=args.force_crop)
     # Prepare first so missing OSS fails before Goofish SDK init (SDK prints keys).
     prepared = preparer.execute(args.id, require_public_url=True)
     assert prepared.public_url
@@ -168,24 +286,42 @@ def cmd_create_unpublished(args: argparse.Namespace, settings: Settings) -> int:
     if args.price_yuan is not None:
         draft = draft.with_overrides(price_fen=int(round(args.price_yuan * 100)))
 
+    # Wall / production must pass --title-prefix "" ; default keeps [测试] safety prefix.
     prefix = args.title_prefix if args.title_prefix is not None else "[测试]"
     publisher = PublishListing(gateway, state, settings.shop)
-    result = publisher.execute(draft, title_prefix=prefix, force=args.force)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        result = publisher.execute(draft, title_prefix=prefix, force=args.force)
+
+    listed_at = _now_iso() if result.ok else None
+    wall_row = _write_wall_after_draft(
+        settings,
+        wins,
+        external_id=args.id,
+        draft=draft,
+        image_url=prepared.public_url,
+        crop_path=str(prepared.local_path),
+        goofish_product_id=result.record.goofish_product_id or None,
+        listed_at=listed_at,
+        error=None if result.ok else (result.record.error or "publish failed"),
+    )
+    # Structured only — never echo SDK raw stdout / token-bearing debug blobs.
     _print_json(
         {
             "ok": result.ok,
-            "record": {
-                "external_id": result.record.external_id,
-                "status": result.record.status.value,
-                "goofish_product_id": result.record.goofish_product_id,
-                "error": result.record.error,
-                "title": result.record.title,
-                "price_fen": result.record.price_fen,
-            },
+            "external_id": result.record.external_id,
+            "status": result.record.status.value,
+            "goofish_product_id": result.record.goofish_product_id,
+            "error": result.record.error,
+            "title": result.record.title,
+            "price_fen": result.record.price_fen,
             "listing_image_url": prepared.public_url,
             "crop_local_path": str(prepared.local_path),
-            "raw_response": result.raw_response,
-            "note": "Uses create_product with cropped card-face image only.",
+            "wall_draft": wall_row,
+            "note": (
+                "Uses create_product with cropped card-face image only. "
+                'For production listings pass --title-prefix "".'
+            ),
         }
     )
     return 0 if result.ok else 1
@@ -241,6 +377,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prepare.set_defaults(func=cmd_prepare_image)
 
+    sync = sub.add_parser(
+        "sync-wall-drafts",
+        help="Rebuild state/listing-drafts.json for muse wall feed",
+    )
+    sync.set_defaults(func=cmd_sync_wall_drafts)
+
     create = sub.add_parser(
         "create-unpublished",
         help="Crop+upload then create product (never uses watermarked source URL)",
@@ -256,7 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument(
         "--title-prefix",
         default="[测试]",
-        help="Prefix for safety; pass empty string to disable",
+        help='Prefix for safety; pass "" for production wall listings',
     )
     create.add_argument(
         "--force",

@@ -34,6 +34,7 @@ class Settings:
     results_dir: Path
     runs_dir: Path
     listing_state_path: Path
+    listing_drafts_path: Path
     crops_dir: Path
     image_oss: OssImageHostConfig
     image_oss_key_prefix: str
@@ -80,6 +81,11 @@ def load_settings(env_file: Path | None = None) -> Settings:
     state_path = Path(state_raw)
     if not state_path.is_absolute():
         state_path = root / state_path
+
+    drafts_raw = os.getenv("LISTING_DRAFTS_PATH", "state/listing-drafts.json")
+    drafts_path = Path(drafts_raw)
+    if not drafts_path.is_absolute():
+        drafts_path = root / drafts_path
 
     crops_raw = os.getenv("CROPS_DIR", "state/crops")
     crops_dir = Path(crops_raw)
@@ -148,6 +154,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         results_dir=results,
         runs_dir=runs,
         listing_state_path=state_path,
+        listing_drafts_path=drafts_path,
         crops_dir=crops_dir,
         image_oss=image_oss,
         image_oss_key_prefix=image_oss_key_prefix,
