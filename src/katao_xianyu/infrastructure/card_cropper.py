@@ -90,82 +90,88 @@ def _is_portrait(img: np.ndarray) -> bool:
     return h >= w
 
 
-def _upright_edge_score(crop: np.ndarray) -> float:
-    """Higher when vertical structure dominates (upright portrait text/edges).
+def _normalize_card_orientation(
+    crop: np.ndarray, *, source_shape: tuple[int, int] | None = None
+) -> np.ndarray:
+    """Never flip portrait→landscape; rotate landscape→portrait only when needed.
 
-    Sideways cards put long edges / signature strokes horizontally.
-    """
-    h, w = crop.shape[:2]
-    if h < 16 or w < 16:
-        return 0.0
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    # Vertical edges (gx) strong ⇒ upright content; horizontal edges (gy) ⇒ sideways.
-    return float(np.mean(np.abs(gx))) - float(np.mean(np.abs(gy)))
-
-
-def _normalize_card_orientation(crop: np.ndarray) -> np.ndarray:
-    """Pick upright orientation; never silently flip a portrait card to landscape.
-
-    - Portrait crops stay portrait unless upright score clearly prefers a 90° turn
-      that remains portrait (rare; usually a no-op).
-    - Landscape crops may rotate to portrait when upright score + watermark improve.
-    - True landscape designs stay landscape when rotation does not help.
+    Portrait/square sources (after EXIF) already hold upright cards — including
+    true landscape designs like Ferran. Rotating those landscape boxes makes
+    the content sideways. Only rotate when the *source photo* itself is
+    landscape (sideways phone shot without usable EXIF).
     """
     h, w = crop.shape[:2]
     if min(h, w) < 16:
         return crop
-
-    candidates = [crop]
-    cw = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
-    ccw = cv2.rotate(crop, cv2.ROTATE_90_COUNTERCLOCKWISE)
-    candidates.extend([cw, ccw])
-
-    portrait_src = _is_portrait(crop)
-
-    def _score(img: np.ndarray) -> float:
-        # Strongly prefer keeping the source aspect class for portrait sources
-        # (Gimenez regression: do not accept landscape after a "helpful" rotate).
-        if portrait_src and not _is_portrait(img):
-            return -1e9
-        upright = _upright_edge_score(img)
-        wm = watermark_mat_score(img)
-        return upright - 2.5 * wm
-
-    best = max(candidates, key=_score)
-    # Landscape source: only rotate to portrait when clearly better.
-    if (not portrait_src) and _is_portrait(best):
-        if _score(best) < _score(crop) + 0.15:
+    # Already portrait: do not silently turn into landscape.
+    if h >= w * 0.95:
+        return crop
+    if source_shape is not None:
+        sh, sw = source_shape
+        if sh >= sw * 0.95:
             return crop
+
+    keep_wm = watermark_mat_score(crop)
+    best = crop
+    best_wm = keep_wm
+    for flag in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+        rotated = cv2.rotate(crop, flag)
+        if not _is_portrait(rotated):
+            continue
+        wm = watermark_mat_score(rotated)
+        if wm + 0.03 < best_wm or (abs(wm - best_wm) <= 0.02 and best is crop):
+            best = rotated
+            best_wm = wm
     return best
 
 
 def _match_cached_orientation(new_crop: np.ndarray, cached: np.ndarray) -> np.ndarray:
-    """When re-cropping, keep the same portrait/landscape class as the cache."""
+    """When re-cropping, prefer the orientation class of the human-accepted cache.
+
+    Rotate content (not just the frame) via 90° turns; if still mismatched, abort
+    so we never upload a sideways card inside a portrait JPEG.
+    """
     if _is_portrait(new_crop) == _is_portrait(cached):
         return new_crop
+    candidates = []
     for flag in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
         rotated = cv2.rotate(new_crop, flag)
         if _is_portrait(rotated) == _is_portrait(cached):
-            return rotated
-    raise CardCropError(
-        "re-crop flipped orientation vs cached crop "
-        f"(cached={'portrait' if _is_portrait(cached) else 'landscape'}, "
-        f"new={'portrait' if _is_portrait(new_crop) else 'landscape'}); "
-        "abort upload — restore cache or crop manually"
-    )
+            candidates.append(rotated)
+    if not candidates:
+        raise CardCropError(
+            "re-crop flipped orientation vs cached crop "
+            f"(cached={'portrait' if _is_portrait(cached) else 'landscape'}, "
+            f"new={'portrait' if _is_portrait(new_crop) else 'landscape'}); "
+            "abort upload — restore cache or crop manually"
+        )
+    # Among aspect-matching rotations, pick the cleaner mat.
+    return min(candidates, key=watermark_mat_score)
 
 
-def _pad_crop(crop: np.ndarray, image_bgr: np.ndarray, *, pad_frac: float = 0.02) -> np.ndarray:
-    """Add a thin border from the source so force crops do not clip serial digits."""
-    # We only have the cropped array here; pad by replicating edge pixels.
-    h, w = crop.shape[:2]
-    pad_y = max(2, int(round(h * pad_frac)))
-    pad_x = max(2, int(round(w * pad_frac)))
-    return cv2.copyMakeBorder(
-        crop, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_REPLICATE
-    )
+def _expand_crop_from_source(
+    crop: np.ndarray, source: np.ndarray, *, pad_frac: float = 0.04
+) -> np.ndarray:
+    """Pad using real source pixels (not edge replicate) so serial digits stay intact."""
+    ch, cw = crop.shape[:2]
+    sh, sw = source.shape[:2]
+    if ch + 4 >= sh or cw + 4 >= sw or ch < 16 or cw < 16:
+        return crop
+    try:
+        result = cv2.matchTemplate(source, crop, cv2.TM_CCOEFF_NORMED)
+    except cv2.error:
+        return crop
+    _min_val, max_val, _min_loc, max_loc = cv2.minMaxLoc(result)
+    if max_val < 0.55:
+        return crop
+    x, y = max_loc
+    pad_x = max(4, int(round(cw * pad_frac)))
+    pad_y = max(4, int(round(ch * pad_frac)))
+    x0 = max(0, x - pad_x)
+    y0 = max(0, y - pad_y)
+    x1 = min(sw, x + cw + pad_x)
+    y1 = min(sh, y + ch + pad_y)
+    return source[y0:y1, x0:x1]
 
 
 def _trim_to_card_aspect(crop: np.ndarray) -> np.ndarray:
@@ -271,7 +277,8 @@ def _crop_via_saturation_projection(image_bgr: np.ndarray) -> np.ndarray | None:
     bw, bh = x1 - x0, y1 - y0
     area_ratio = (bw * bh) / float(h * w)
     # Patch windows / jersey color blobs are colorful but tiny vs the real card.
-    if area_ratio < _MIN_SAT_AREA_RATIO or area_ratio > 0.82:
+    # Also reject near-full-frame sat spans (Ramos/Ferran watermark+mat fused).
+    if area_ratio < _MIN_SAT_AREA_RATIO or area_ratio > 0.72:
         return None
     if not _aspect_ok(bw, bh) and _aspect_score(bw, bh) > 0.35:
         # Still accept if close after trim
@@ -303,13 +310,17 @@ def _crop_via_edges(image_bgr: np.ndarray) -> np.ndarray | None:
     for contour in contours:
         area = cv2.contourArea(contour)
         ratio = area / area_img
-        # Reject near-full-frame blobs (card+watermark fused).
-        if ratio < 0.12 or ratio > 0.72:
+        # Reject near-full-frame blobs (card+watermark fused). Bounding-rect
+        # area also checked — contour area alone missed Ramos/Ferran loose boxes.
+        if ratio < 0.12 or ratio > 0.65:
             continue
         peri = cv2.arcLength(contour, True)
         approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
         x, y, bw, bh = cv2.boundingRect(contour)
         if bw < 1 or bh < 1:
+            continue
+        bbox_ratio = (bw * bh) / area_img
+        if bbox_ratio > 0.72:
             continue
         if not _aspect_ok(bw, bh):
             continue
@@ -328,8 +339,14 @@ def _crop_via_edges(image_bgr: np.ndarray) -> np.ndarray | None:
             wm_pen = 1.2 * wm
         else:
             wm_pen = 3.5 * wm
-        # Mild preference for tighter boxes once aspect/wm look right.
-        score = ratio - 0.35 * dist - 0.8 * aspect_pen - wm_pen - 0.05 * max(0.0, ratio - 0.45)
+        # Prefer tighter boxes; penalize fat bounding rects.
+        score = (
+            ratio
+            - 0.35 * dist
+            - 0.8 * aspect_pen
+            - wm_pen
+            - 0.35 * max(0.0, bbox_ratio - 0.45)
+        )
         is_quad = len(approx) == 4 and cv2.isContourConvex(approx)
         if is_quad:
             score += 0.08
@@ -369,8 +386,16 @@ def detect_and_crop_card(
         raise CardCropError("no card-like contour in area band")
 
     scored: list[tuple[float, np.ndarray]] = []
+    source_is_portrait = src_h >= src_w * 0.95
     for raw in attempts:
-        crop = _normalize_card_orientation(raw)
+        # Expand on the unrotated source first so force-pad recovers real pixels
+        # (serial digits / headroom) instead of replicating clipped edges.
+        candidate = raw
+        if pad_edges:
+            candidate = _expand_crop_from_source(candidate, image_bgr, pad_frac=0.045)
+        crop = _normalize_card_orientation(
+            candidate, source_shape=(src_h, src_w)
+        )
         crop = _trim_to_card_aspect(crop)
         if crop.size == 0 or min(crop.shape[:2]) < 32:
             continue
@@ -379,13 +404,28 @@ def detect_and_crop_card(
         # Futera Unique patch-window failure: colorful middle strip ~7% of frame.
         if area_ratio < _MIN_FINAL_AREA_RATIO:
             continue
+        # Near-full-frame = watermark/mat still inside (Ramos 562×798 / Ferran 585×800).
+        if area_ratio > 0.72:
+            continue
         aspect_pen = _aspect_score(cw, ch)
         wm = watermark_mat_score(crop)
-        # Skip logo-on-mat crops unless caller explicitly allows them.
-        if wm > _WATERMARK_MAT_SCORE_MAX and not allow_watermark_heavy:
+        # Autograph / nameplate cards (Gimenez) inflate mat_score; allow a bit more
+        # headroom when the box already looks like a clean portrait card.
+        wm_limit = _WATERMARK_MAT_SCORE_MAX
+        if _is_portrait(crop) and aspect_pen <= 0.08 and 0.25 <= area_ratio <= 0.65:
+            wm_limit = max(wm_limit, 0.30)
+        if wm > wm_limit and not allow_watermark_heavy:
             continue
-        # Prefer clean mat + card aspect; slight preference against overly loose boxes.
-        score = -aspect_pen - 3.5 * max(0.0, wm - 0.04) + 0.45 * area_ratio
+        # Prefer clean mat + card aspect; punish loose boxes that ate the mat.
+        score = (
+            -aspect_pen
+            - 3.5 * max(0.0, wm - 0.04)
+            - 1.4 * max(0.0, area_ratio - 0.55)
+            + 0.15 * area_ratio
+        )
+        # After EXIF, upright portrait boxes beat sideways landscape bands.
+        if source_is_portrait and _is_portrait(crop):
+            score += 0.55
         scored.append((score, crop))
 
     if not scored:
@@ -403,7 +443,12 @@ def detect_and_crop_card(
             f"crop area too small ({best_ratio:.1%} of source); refusing partial card face"
         )
     wm = watermark_mat_score(best)
-    if wm > _WATERMARK_MAT_SCORE_MAX and not allow_watermark_heavy:
+    bh, bw = best.shape[:2]
+    aspect_pen = _aspect_score(bw, bh)
+    wm_limit = _WATERMARK_MAT_SCORE_MAX
+    if _is_portrait(best) and aspect_pen <= 0.08 and 0.25 <= best_ratio <= 0.65:
+        wm_limit = max(wm_limit, 0.30)
+    if wm > wm_limit and not allow_watermark_heavy:
         raise CardCropError(
             f"crop still looks watermark-heavy (mat_score={wm:.3f}); "
             "re-check source or crop manually (prepare-image/backfill --force "
@@ -414,9 +459,62 @@ def detect_and_crop_card(
             "accepting watermark-heavy crop (mat_score=%.3f) because allow_watermark_heavy=True",
             wm,
         )
-    if pad_edges:
-        best = _pad_crop(best, image_bgr, pad_frac=0.025)
-    return best
+    return _trim_dark_mat_borders(best)
+
+
+def _trim_dark_mat_borders(crop: np.ndarray) -> np.ndarray:
+    """Peel dark seller-mat strips (拔脚 logo band) from crop borders."""
+    h, w = crop.shape[:2]
+    if h < 64 or w < 64:
+        return crop
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    y0, y1 = 0, h
+    x0, x1 = 0, w
+    step = max(4, h // 40)
+
+    def _mat_band(band: np.ndarray) -> bool:
+        if band.size == 0:
+            return False
+        dark = float((band[:, :, 2] < 50).mean())
+        white = float(((band[:, :, 2] > 190) & (band[:, :, 1] < 55)).mean())
+        return dark >= 0.40 and white >= 0.02
+
+    # Bottom then top; stop before eating >20% of the card.
+    while y1 - y0 > int(h * 0.80) and _mat_band(hsv[max(y0, y1 - step) : y1, x0:x1]):
+        y1 -= step
+    while y1 - y0 > int(h * 0.80) and _mat_band(hsv[y0 : y0 + step, x0:x1]):
+        y0 += step
+    trimmed = crop[y0:y1, x0:x1]
+    return trimmed if min(trimmed.shape[:2]) >= 32 else crop
+
+
+def _apply_exif_orientation(image_bgr: np.ndarray, encoded: bytes) -> np.ndarray:
+    """Honor JPEG EXIF orientation (iPhone shots often store rotate flags)."""
+    try:
+        from PIL import Image, ImageOps
+        import io
+
+        pil = Image.open(io.BytesIO(encoded))
+        if pil.getexif().get(274, 1) in (1, None):
+            return image_bgr
+        fixed = ImageOps.exif_transpose(pil)
+        rgb = np.array(fixed.convert("RGB"))
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    except Exception:  # noqa: BLE001 — EXIF is best-effort
+        return image_bgr
+
+
+def load_image_bytes(encoded: bytes) -> np.ndarray:
+    """Decode JPEG/PNG bytes and apply EXIF orientation."""
+    arr = np.frombuffer(encoded, dtype=np.uint8)
+    image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if image is None:
+        raise CardCropError("failed to decode image bytes")
+    return _apply_exif_orientation(image, encoded)
+
+
+def load_image_file(path: Path) -> np.ndarray:
+    return load_image_bytes(Path(path).read_bytes())
 
 
 def download_image(url: str, *, timeout: float = 60.0) -> np.ndarray:
@@ -426,11 +524,7 @@ def download_image(url: str, *, timeout: float = 60.0) -> np.ndarray:
     }
     resp = requests.get(url, headers=headers, timeout=timeout)
     resp.raise_for_status()
-    arr = np.frombuffer(resp.content, dtype=np.uint8)
-    image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if image is None:
-        raise CardCropError("failed to decode downloaded image")
-    return image
+    return load_image_bytes(resp.content)
 
 
 class OpenCvCardCropper:

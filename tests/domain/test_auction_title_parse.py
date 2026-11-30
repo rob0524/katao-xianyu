@@ -209,14 +209,87 @@ def test_parse_mbeumo_not_incredible():
 
 def test_parse_dual_players_pedro_hwang():
     title = (
-        "2023-24 Panini Impeccable Pedro Neto 佩德罗 黄喜灿 /99编 物料"
+        "【拔脚代卖】2023-24 Panini Impeccable 英超 小真金 Pedro Neto "
+        "佩德罗Hee-chan Hwang 黄喜灿 双人 双窗物料切割 球衣 50/99编 "
+        "收藏必备 瑕疵如图｜拔脚绿豆G158"
     )
     identity = parse_identity_from_auction_title(title)
     assert "Pedro Neto" in identity.players or "Neto" in identity.player_query
     assert "黄喜灿" in identity.players
+    assert "佩德罗" in identity.players
+    joined = " ".join(identity.players)
+    assert "双人" not in joined
+    assert "双窗" not in joined
+    assert "Hee-chan" in joined or "Hwang" in joined
     title_out = build_title(identity, fallback="154489806")
     assert "黄喜灿" in title_out
+    assert "双人" not in title_out or title_out.index("黄喜灿") < title_out.index("双人")
     assert title_out.endswith("卡品如图 不退不换")
+
+
+def test_parse_ramos_rejects_road_and_tail_noise():
+    title = (
+        "2025-26 【腕龙代卖】 #腕龙亦风ZX2# Panini Donruss 世界杯之路 杜蕾斯 "
+        "贡萨洛 拉莫斯 巴黎圣日耳曼 葡萄牙 尾编 25/25编 紫mojo折 GONÇALO RAMOS"
+    )
+    identity = parse_identity_from_auction_title(title)
+    joined = " ".join(identity.players)
+    assert "之路" not in joined
+    assert "尾编" not in identity.players
+    assert "贡萨洛" in joined and "拉莫斯" in joined
+    assert identity.teams == ("巴黎圣日耳曼",)
+
+
+def test_parse_neves_rejects_knockout_box_glue():
+    title = (
+        "【拔脚代卖】2026 Topps knockout欧冠淘汰盒 Joao Neves 本菲卡 若奥 内维斯 "
+        "大巴黎 签字 06/99编 收藏必备 瑕疵如图｜拔脚很快BQ33"
+    )
+    identity = parse_identity_from_auction_title(title)
+    joined = " ".join(identity.players)
+    assert "淘汰盒" not in joined
+    assert "若奥" in joined and "内维斯" in joined
+    assert identity.series == "Knockout"
+    assert "大巴黎" in identity.teams and "本菲卡" in identity.teams
+
+
+def test_parse_gimenez_keeps_five_char_cn_name():
+    title = (
+        "【拔脚代卖】2023 Panini Immaculate 爱咪咪 Jose Maria Gimenez "
+        "何塞希门尼斯 吉梅内斯 马竞  乌拉圭 大窗物料切割 48/99编 "
+        "收藏必备 瑕疵如图｜拔脚曼波E46"
+    )
+    identity = parse_identity_from_auction_title(title)
+    assert "何塞希门尼斯" in identity.players
+    joined = " ".join(identity.players)
+    assert "大窗" not in joined
+    assert "何塞" not in identity.players  # not split off the 5-char name
+
+
+def test_parse_ferran_dedupes_barca_alias():
+    title = (
+        "2025-26 卡卡沃 KAKAWOW 队盒 费兰 托雷斯 巴塞罗那 巴萨 西班牙 "
+        "100编 物料 球衣卡 FERRAN 多图已拍看品"
+    )
+    identity = parse_identity_from_auction_title(title)
+    assert identity.teams == ("巴塞罗那",)
+
+
+def test_parse_debruyne_keeps_team_order():
+    title = (
+        "2024 Topps Stadium Club Chrome 竞技场 Kevin De Bruyne 凯文 德布劳内 "
+        "丁丁 比利时 曼城 那不勒斯 签字 会员盒独占 变化版 橙棱镜折 25编"
+    )
+    identity = parse_identity_from_auction_title(title)
+    assert identity.teams == ("曼城", "那不勒斯")
+    assert "丁丁" in identity.nicknames
+
+
+def test_football_star_card_not_player():
+    identity = parse_identity_from_auction_title("2024 Topps 足球球星卡 Messi 梅西")
+    assert "足球球星卡" not in identity.players
+    assert "球星卡" not in identity.players
+    assert "Messi" in identity.players or "梅西" in identity.players
 
 
 def test_title_keeps_suffix_within_120():

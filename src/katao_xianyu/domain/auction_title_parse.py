@@ -56,6 +56,10 @@ _SERIES_ALIASES: tuple[tuple[str, tuple[str, str]], ...] = (
     ("museum", ("Museum Collection", "博物馆")),
     ("博物馆", ("Museum Collection", "博物馆")),
     ("元年", ("Donruss", "元年")),
+    ("世界杯之路", ("World Cup Road", "世界杯之路")),
+    ("欧冠淘汰盒", ("Knockout", "淘汰盒")),
+    ("knockout", ("Knockout", "淘汰盒")),
+    ("淘汰盒", ("Knockout", "淘汰盒")),
     ("欧冠", ("UCL", "欧冠")),
     ("world cup", ("World Cup", "世界杯")),
     ("世界杯", ("World Cup", "世界杯")),
@@ -135,6 +139,7 @@ _TEAMS: tuple[str, ...] = (
     "皇马",
     "巴萨",
     "拜仁",
+    "大巴黎",
     "巴黎",
     "国米",
     "米兰",
@@ -168,6 +173,20 @@ _TEAMS: tuple[str, ...] = (
     "阿贾克斯",
     "PSG",
 )
+
+# Short team nicknames collapse into the longer form when both appear.
+_TEAM_CANONICAL: dict[str, str] = {
+    "巴萨": "巴塞罗那",
+    "巴黎": "巴黎圣日耳曼",
+    "大巴黎": "巴黎圣日耳曼",
+    "PSG": "巴黎圣日耳曼",
+    "国米": "国际米兰",
+    "尤文": "尤文图斯",
+    "拜仁": "拜仁慕尼黑",
+    "曼城": "曼彻斯特城",
+    "曼联": "曼彻斯特联",
+    "马竞": "马德里竞技",
+}
 
 # League / filler words often left in auction titles (not teams/nationalities).
 _PLAYER_NOISE_CN: frozenset[str] = frozenset(
@@ -211,6 +230,18 @@ _PLAYER_NOISE_CN: frozenset[str] = frozenset(
         "多图已拍看品",
         "多图已拍",
         "已拍看品",
+        # Product / layout fillers that glued into spaced CN names (验收 2026-11-30)
+        "世界杯之路",
+        "之路",
+        "淘汰盒",
+        "欧冠淘汰盒",
+        "双人",
+        "双窗",
+        "大窗",
+        "尾编",
+        "普签",
+        "足球球星卡",
+        "球星卡",
     }
 )
 
@@ -262,6 +293,8 @@ _NICKNAMES: frozenset[str] = frozenset({"丁丁", "二娃"})
 # Longest-first extras kept verbatim from auction title.
 _EXTRA_PHRASES: tuple[str, ...] = (
     "patch球皮切割",
+    "双窗物料切割",
+    "大窗物料切割",
     "球皮切割",
     "物料切割",
     "会员盒独占",
@@ -273,8 +306,13 @@ _EXTRA_PHRASES: tuple[str, ...] = (
     "球衣卡",
     "GU落场",
     "超低编",
+    "尾编",
+    "普签",
     "亲穿",
     "镜面",
+    "双窗",
+    "大窗",
+    "双人",
     "SSP",
     "切割",
 )
@@ -313,11 +351,17 @@ _ATTR_FORMS: tuple[tuple[str, str, bool], ...] = (
 )
 _PARALLEL_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{1,12}折)")
 _CN_NAME_RE = re.compile(r"[\u4e00-\u9fff·•]{2,8}")
+# Only match at CJK token boundaries — never slice inside 「何塞希门尼斯」.
 _CN_SPACED_NAME_RE = re.compile(
+    r"(?<![\u4e00-\u9fff])"
     r"([\u4e00-\u9fff]{1,4}(?:\s+[\u4e00-\u9fff]{1,4}){1,2})"
+    r"(?![\u4e00-\u9fff])"
 )
+# Lookbehind avoids requiring \\b so 「佩德罗Hee-chan Hwang」still yields Hee-chan Hwang.
 _EN_NAME_RE = re.compile(
-    r"\b([A-ZÀ-ÖØ-Ý][A-Za-zÀ-öø-ÿ''.-]+(?:\s+[A-ZÀ-ÖØ-Ý][A-Za-zÀ-öø-ÿ''.-]+){0,3})\b"
+    r"(?<![A-Za-zÀ-ÖØ-öø-ÿ])"
+    r"([A-ZÀ-ÖØ-Ý][A-Za-zÀ-öø-ÿ''.-]+(?:\s+[A-ZÀ-ÖØ-Ý][A-Za-zÀ-öø-ÿ''.-]+){0,3})"
+    r"(?![A-Za-zÀ-ÖØ-öø-ÿ])"
 )
 _EN_BRAND_BLOCK: frozenset[str] = frozenset(
     {
@@ -440,20 +484,41 @@ def _take_year(text: str) -> tuple[str, str, str]:
 
 
 def _take_list(text: str, needles: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
-    """Pull known tokens (teams/nationalities) longest-first; leave order of first hits."""
-    found: list[str] = []
+    """Pull known tokens longest-first; preserve first-seen order in the title."""
+    hits: list[tuple[int, str]] = []
     remaining = text
-    # Sort by length descending so 巴塞罗那 beats 巴萨 when both present as substrings
     for needle in sorted(needles, key=len, reverse=True):
-        if needle in remaining:
-            found.append(needle)
-            remaining = remaining.replace(needle, " ")
-    # Stable unique, preserve first-seen order in original text
+        idx = remaining.find(needle)
+        if idx >= 0:
+            hits.append((idx, needle))
+            remaining = remaining.replace(needle, " ", 1)
+    hits.sort(key=lambda t: t[0])
     ordered: list[str] = []
-    for needle in needles:
-        if needle in found and needle not in ordered:
+    for _idx, needle in hits:
+        if needle not in ordered:
             ordered.append(needle)
     return tuple(ordered), " ".join(remaining.split())
+
+
+def _dedupe_teams(teams: tuple[str, ...]) -> tuple[str, ...]:
+    """Drop short aliases when the full club name is also present; keep title order.
+
+    「巴塞罗那 巴萨」→「巴塞罗那」. Lone「曼城」stays「曼城」(do not invent 曼彻斯特城).
+    """
+    if not teams:
+        return teams
+    full_names = {t for t in teams if t not in _TEAM_CANONICAL}
+    out: list[str] = []
+    seen_canon: set[str] = set()
+    for team in teams:
+        canon = _TEAM_CANONICAL.get(team, team)
+        if team in _TEAM_CANONICAL and canon in full_names:
+            continue
+        if canon in seen_canon:
+            continue
+        out.append(team)
+        seen_canon.add(canon)
+    return tuple(out)
 
 
 def _take_extras(text: str) -> tuple[tuple[str, ...], str]:
@@ -573,7 +638,9 @@ def _strip_player_prefixes(name: str) -> str:
     return " ".join(parts).strip()
 
 
-def _take_players(text: str) -> tuple[tuple[str, ...], str]:
+def _take_players(
+    text: str, *, dual_card: bool = False
+) -> tuple[tuple[str, ...], str]:
     """Extract player labels without guessing beyond tokens still in the title."""
     players: list[str] = []
     remaining = text
@@ -597,25 +664,36 @@ def _take_players(text: str) -> tuple[tuple[str, ...], str]:
 
     cn_players: list[str] = []
     # Prefer spaced CN full names ("费兰 托雷斯") before single tokens.
-    # Do NOT merge two full names on a dual-player card ("佩德罗 黄喜灿").
+    # Dual-player cards keep separate CN names ("佩德罗 黄喜灿").
     for match in _CN_SPACED_NAME_RE.finditer(remaining):
         raw = match.group(1).strip()
         bits = raw.split()
-        # Drop leading filler glued onto the name (e.g. 竞技场 凯文 德布劳内)
+        # Drop leading/trailing filler glued onto the name
         while bits and (
             _is_blocked_player_token(bits[0])
             or bits[0] in _TEAMS
             or bits[0] in _NATIONALITIES
         ):
             bits = bits[1:]
+        while bits and (
+            _is_blocked_player_token(bits[-1])
+            or bits[-1] in _TEAMS
+            or bits[-1] in _NATIONALITIES
+        ):
+            bits = bits[:-1]
         if len(bits) < 2:
             continue
         if any(_is_blocked_player_token(b) for b in bits):
             continue
         if any(b in _TEAMS or b in _NATIONALITIES for b in bits):
             continue
-        # Given+family usually has a short part (≤2); two ≥3 tokens stay separate.
-        if all(len(b) >= 3 for b in bits):
+        # Merge given+family. On dual cards, only merge when a short part remains
+        # (费兰 托雷斯); never glue two full surnames (佩德罗 黄喜灿).
+        if dual_card and all(len(b) >= 3 for b in bits):
+            continue
+        if (not dual_card) and len(bits) == 2:
+            pass  # 贡萨洛 拉莫斯 / 凯文 德布劳内
+        elif all(len(b) >= 3 for b in bits):
             continue
         joined = "·".join(bits)
         if _is_blocked_player_token(joined):
@@ -666,6 +744,7 @@ def parse_identity_from_auction_title(title: str) -> CardIdentity:
     if not title or not title.strip():
         return CardIdentity()
 
+    dual_card = ("双人" in title) or ("双窗" in title)
     text = _strip_noise(title)
     year, year_raw, text = _take_year(text)
     brand, text = _take_brand(text)
@@ -673,13 +752,14 @@ def parse_identity_from_auction_title(title: str) -> CardIdentity:
     serial, print_run, text = _take_serial(text)
     nationalities, text = _take_list(text, _NATIONALITIES)
     teams, text = _take_list(text, _TEAMS)
+    teams = _dedupe_teams(teams)
     nicknames, text = _take_nicknames(text)
     extras, text = _take_extras(text)
     attribute_form, signed, parallels, text = _take_attributes(text)
     text = " ".join(_PRODUCT_LINE_RE.sub(" ", text).split())
     text = _strip_player_noise_tokens(text)
     if year or brand or series or serial or print_run or attribute_form or extras:
-        players, _rest = _take_players(text)
+        players, _rest = _take_players(text, dual_card=dual_card)
     else:
         players = ()
     # Prefer Latin name as player_query when present (wall search / EN slot).
