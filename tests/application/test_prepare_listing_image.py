@@ -81,3 +81,14 @@ def test_prepare_uploads_when_configured(tmp_path: Path):
     assert result.public_url.startswith("https://cdn.example.com/")
     assert "cardhobby.com" not in result.public_url
     assert host.uploads
+
+
+def test_prepare_does_not_upload_without_require_public_even_if_configured(tmp_path: Path):
+    """--upload is the only switch; OSS configured must not auto-upload."""
+    host = _FakeHost(True)
+    prep = PrepareListingImage(
+        _FakeWins(_card()), _FakeCropper(tmp_path / "1.jpg"), host
+    )
+    result = prep.execute("1", require_public_url=False)
+    assert result.public_url is None
+    assert host.uploads == []

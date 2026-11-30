@@ -70,8 +70,10 @@ class PrepareListingImage:
         except Exception as exc:  # noqa: BLE001 — normalize for CLI/publish
             raise ImagePrepareError(f"card crop failed for {external_id}: {exc}") from exc
 
+        # --upload / require_public_url is the only upload switch. Having OSS
+        # configured must NOT auto-upload (force re-crop would overwrite CDN).
         public_url: str | None = None
-        if require_public_url or self._host.is_configured():
+        if require_public_url:
             if not self._host.is_configured():
                 raise ImagePrepareError(
                     "image host (OSS) is not configured; set IMAGE_OSS_* in .env. "

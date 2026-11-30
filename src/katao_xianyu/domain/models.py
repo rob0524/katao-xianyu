@@ -23,6 +23,9 @@ class CardIdentity:
     players: tuple[str, ...] = ()
     player_query: str = ""
     teams: tuple[str, ...] = ()
+    nationalities: tuple[str, ...] = ()
+    nicknames: tuple[str, ...] = ()
+    extras: tuple[str, ...] = ()  # 大比例/SSP/完美签/亲穿/镜面… from auction title
     serial: str = ""
     print_run: str | None = None
     parallel: tuple[str, ...] = ()
@@ -38,6 +41,11 @@ class CardIdentity:
             return cls()
         players = data.get("players") or []
         teams = data.get("teams") or []
+        nationalities = data.get("nationalities") or data.get("nationality") or []
+        if isinstance(nationalities, str):
+            nationalities = [nationalities] if nationalities else []
+        nicknames = data.get("nicknames") or []
+        extras = data.get("extras") or []
         parallel = data.get("parallel") or []
         parallel_phrases = data.get("parallel_phrases") or []
         return cls(
@@ -49,6 +57,9 @@ class CardIdentity:
             players=tuple(str(p) for p in players),
             player_query=str(data.get("player_query") or ""),
             teams=tuple(str(t) for t in teams),
+            nationalities=tuple(str(n) for n in nationalities),
+            nicknames=tuple(str(n) for n in nicknames),
+            extras=tuple(str(e) for e in extras),
             serial=str(data.get("serial") or ""),
             print_run=(
                 str(data["print_run"]) if data.get("print_run") is not None else None

@@ -58,10 +58,17 @@ def _wall_writer(settings: Settings) -> WallDraftWriter:
 
 
 def _compose_image_prep(
-    settings: Settings, *, force_crop: bool = False
+    settings: Settings,
+    *,
+    force_crop: bool = False,
+    allow_watermark_heavy: bool = False,
 ) -> tuple[LiveJsonWinSource, PrepareListingImage, CardHobbyItemPageClient]:
     wins, _state, item_page = _compose(settings)
-    cropper = OpenCvCardCropper(settings.crops_dir, force=force_crop)
+    cropper = OpenCvCardCropper(
+        settings.crops_dir,
+        force=force_crop,
+        allow_watermark_heavy=allow_watermark_heavy,
+    )
     host = build_image_host(settings.image_oss)
     preparer = PrepareListingImage(
         wins,
@@ -191,7 +198,13 @@ def cmd_draft(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_prepare_image(args: argparse.Namespace, settings: Settings) -> int:
-    wins, preparer, _item_page = _compose_image_prep(settings, force_crop=args.force)
+    # --force: re-crop cache + accept watermark-heavy crops after human review
+    # (same semantics as backfill --force). Without --upload, OSS is untouched.
+    wins, preparer, _item_page = _compose_image_prep(
+        settings,
+        force_crop=args.force,
+        allow_watermark_heavy=bool(args.force),
+    )
     require_public = bool(args.upload)
     if args.upload and not settings.image_host_ready:
         raise SystemExit(
@@ -337,7 +350,11 @@ def cmd_backfill(args: argparse.Namespace, settings: Settings) -> int:
 def cmd_create_unpublished(args: argparse.Namespace, settings: Settings) -> int:
     """Create product using cropped public image URL only (never raw CardHobby)."""
     wins, state, _item_page = _compose(settings)
-    _wins, preparer, _page = _compose_image_prep(settings, force_crop=args.force_crop)
+    _wins, preparer, _page = _compose_image_prep(
+        settings,
+        force_crop=args.force_crop,
+        allow_watermark_heavy=bool(args.force_crop),
+    )
     # Prepare first so missing OSS fails before Goofish SDK init (SDK prints keys).
     prepared = preparer.execute(args.id, require_public_url=True)
     assert prepared.public_url
@@ -348,6 +365,8 @@ def cmd_create_unpublished(args: argparse.Namespace, settings: Settings) -> int:
 
     if args.title:
         draft = draft.with_overrides(title=args.title)
+    if getattr(args, "content", None):
+        draft = draft.with_overrides(content=args.content)
     if args.price_yuan is not None:
         draft = draft.with_overrides(price_fen=int(round(args.price_yuan * 100)))
 
@@ -446,12 +465,18 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument(
         "--force",
         action="store_true",
-        help="Re-crop even if state/crops/{id}.jpg exists",
+        help=(
+            "Re-crop even if state/crops/{id}.jpg exists; also accept crops that "
+            "fail the watermark-mat heuristic after human review of the source image"
+        ),
     )
     prepare.add_argument(
         "--upload",
         action="store_true",
-        help="Upload cropped JPEG to IMAGE_OSS_* and print public URL",
+        help=(
+            "Upload cropped JPEG to IMAGE_OSS_* and print public URL "
+            "(without this flag, local crop only — OSS is not overwritten)"
+        ),
     )
     prepare.set_defaults(func=cmd_prepare_image)
 
@@ -499,6 +524,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     create.add_argument("--id", required=True, help="CardHobby item id")
     create.add_argument("--title", default=None, help="Override generated title")
+    create.add_argument(
+        "--content",
+        default=None,
+        help="Override generated listing content (wall-finalized copy verbatim)",
+    )
     create.add_argument(
         "--price-yuan",
         type=float,

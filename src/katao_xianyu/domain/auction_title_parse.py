@@ -9,10 +9,13 @@ from katao_xianyu.domain.models import CardIdentity
 
 _BRANDS: tuple[tuple[str, str], ...] = (
     ("upper deck", "Upper Deck"),
+    ("kakawow", "KAKAWOW"),
+    ("卡卡沃", "KAKAWOW"),
     ("panini", "Panini"),
     ("topps", "Topps"),
     ("donruss", "Donruss"),
     ("futera", "Futera"),
+    ("福特拉", "Futera"),
     ("bowman", "Bowman"),
     ("leaf", "Leaf"),
 )
@@ -27,6 +30,7 @@ _SERIES_ALIASES: tuple[tuple[str, tuple[str, str]], ...] = (
     ("爱咪咪", ("Immaculate", "爱咪咪")),
     ("impeccable", ("Impeccable", "Impeccable")),
     ("小真金", ("Impeccable", "Impeccable")),
+    ("incredible", ("Incredible", "Incredible")),
     ("revolution", ("Revolution", "革命")),
     ("革命", ("Revolution", "革命")),
     ("royalty", ("Royalty", "王权")),
@@ -72,7 +76,100 @@ _SERIES_ALIAS_TOKENS: frozenset[str] = frozenset(
     }
 )
 
-# League / club / filler words often left in auction titles.
+_NATIONALITIES: tuple[str, ...] = (
+    "英格兰",
+    "西班牙",
+    "葡萄牙",
+    "意大利",
+    "阿根廷",
+    "比利时",
+    "喀麦隆",
+    "荷兰",
+    "德国",
+    "巴西",
+    "法国",
+    "乌拉圭",
+    "克罗地亚",
+    "丹麦",
+    "瑞典",
+    "挪威",
+    "波兰",
+    "日本",
+    "韩国",
+    "中国",
+    "美国",
+    "墨西哥",
+    "哥伦比亚",
+    "智利",
+    "塞尔维亚",
+    "瑞士",
+    "奥地利",
+    "苏格兰",
+    "威尔士",
+    "爱尔兰",
+    "尼日利亚",
+    "加纳",
+    "塞内加尔",
+    "摩洛哥",
+    "埃及",
+    "澳大利亚",
+)
+
+_TEAMS: tuple[str, ...] = (
+    "巴塞罗那",
+    "曼彻斯特城",
+    "曼彻斯特联",
+    "拜仁慕尼黑",
+    "巴黎圣日耳曼",
+    "国际米兰",
+    "尤文图斯",
+    "多特蒙德",
+    "那不勒斯",
+    "布伦特福德",
+    "热刺",
+    "曼城",
+    "曼联",
+    "切尔西",
+    "阿森纳",
+    "利物浦",
+    "皇马",
+    "巴萨",
+    "拜仁",
+    "巴黎",
+    "国米",
+    "米兰",
+    "尤文",
+    "马竞",
+    "马德里竞技",
+    "塞维利亚",
+    "维拉",
+    "纽卡斯尔",
+    "狼队",
+    "莱斯特",
+    "埃弗顿",
+    "西汉姆",
+    "南安普顿",
+    "布莱顿",
+    "水晶宫",
+    "富勒姆",
+    "伯恩茅斯",
+    "诺丁汉森林",
+    "勒沃库森",
+    "莱比锡",
+    "法兰克福",
+    "沃尔夫斯堡",
+    "亚特兰大",
+    "罗马",
+    "拉齐奥",
+    "佛罗伦萨",
+    "波尔图",
+    "本菲卡",
+    "里斯本竞技",
+    "阿贾克斯",
+    "PSG",
+)
+
+# League / filler words often left in auction titles (not teams/nationalities).
 _PLAYER_NOISE_CN: frozenset[str] = frozenset(
     {
         "英超",
@@ -83,24 +180,6 @@ _PLAYER_NOISE_CN: frozenset[str] = frozenset(
         "欧冠",
         "欧联",
         "世界杯",
-        "曼城",
-        "曼联",
-        "切尔西",
-        "阿森纳",
-        "利物浦",
-        "皇马",
-        "巴萨",
-        "巴塞罗那",
-        "拜仁",
-        "德国",
-        "葡萄牙",
-        "西班牙",
-        "巴西",
-        "法国",
-        "英格兰",
-        "意大利",
-        "荷兰",
-        "阿根廷",
         "二娃",
         "特卡",
         "折射",
@@ -124,6 +203,14 @@ _PLAYER_NOISE_CN: frozenset[str] = frozenset(
         "银平行",
         "金平行",
         "德甲旗舰",
+        "队盒",
+        "手提",
+        "福特拉手提",
+        "福特拉",
+        "球衣",
+        "多图已拍看品",
+        "多图已拍",
+        "已拍看品",
     }
 )
 
@@ -137,6 +224,8 @@ _PLAYER_BLOCK_EN: frozenset[str] = frozenset(
         "pz",
         "ssp",
         "unique",
+        "incredible",
+        "kakawow",
         "world",
         "cup",
         "select",
@@ -155,6 +244,8 @@ _PLAYER_BLOCK_EN: frozenset[str] = frozenset(
         "panini",
         "topps",
         "futera",
+        "bowman",
+        "leaf",
     }
 )
 _PLAYER_PREFIX_PHRASES: tuple[str, ...] = (
@@ -163,6 +254,29 @@ _PLAYER_PREFIX_PHRASES: tuple[str, ...] = (
 )
 _PLAYER_CODE_TOKENS: frozenset[str] = frozenset(
     {"PZ", "SSP", "RC", "AU", "GU", "JA", "SP", "CSP"}
+)
+
+# Known auction nicknames → nicknames field (not primary player).
+_NICKNAMES: frozenset[str] = frozenset({"丁丁", "二娃"})
+
+# Longest-first extras kept verbatim from auction title.
+_EXTRA_PHRASES: tuple[str, ...] = (
+    "patch球皮切割",
+    "球皮切割",
+    "物料切割",
+    "会员盒独占",
+    "大比例SSP",
+    "大比例 SSP",
+    "大比例",
+    "完美签",
+    "变化版",
+    "球衣卡",
+    "GU落场",
+    "超低编",
+    "亲穿",
+    "镜面",
+    "SSP",
+    "切割",
 )
 
 _NOISE_PATTERNS = (
@@ -174,9 +288,7 @@ _NOISE_PATTERNS = (
     r"收藏必备",
     r"瑕疵如图",
     r"卡淘",
-    r"\bGU\b",
-    r"\bJA\b",
-    r"\bRC\b",
+    # Do not strip bare GU/JA/RC here — phrases like 「GU落场」 are extras.
 )
 
 # a/b编 → serial=a, print_run=b; /c编 or c编 → print_run only
@@ -201,6 +313,9 @@ _ATTR_FORMS: tuple[tuple[str, str, bool], ...] = (
 )
 _PARALLEL_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{1,12}折)")
 _CN_NAME_RE = re.compile(r"[\u4e00-\u9fff·•]{2,8}")
+_CN_SPACED_NAME_RE = re.compile(
+    r"([\u4e00-\u9fff]{1,4}(?:\s+[\u4e00-\u9fff]{1,4}){1,2})"
+)
 _EN_NAME_RE = re.compile(
     r"\b([A-ZÀ-ÖØ-Ý][A-Za-zÀ-öø-ÿ''.-]+(?:\s+[A-ZÀ-ÖØ-Ý][A-Za-zÀ-öø-ÿ''.-]+){0,3})\b"
 )
@@ -212,8 +327,10 @@ _EN_BRAND_BLOCK: frozenset[str] = frozenset(
         "futera",
         "bowman",
         "leaf",
+        "kakawow",
         "immaculate",
         "impeccable",
+        "incredible",
         "revolution",
         "royalty",
         "chrome",
@@ -250,9 +367,17 @@ def _take_brand(text: str) -> tuple[str, str]:
     for needle, brand in _BRANDS:
         idx = lower.find(needle)
         if idx >= 0:
-            # Remove first occurrence only
             end = idx + len(needle)
             cleaned = (text[:idx] + " " + text[end:]).strip()
+            # Drop sibling aliases for the same brand (卡卡沃 + KAKAWOW, 福特拉 + Futera)
+            for other_needle, other_brand in _BRANDS:
+                if other_brand != brand:
+                    continue
+                cleaned_lower = cleaned.lower()
+                other_idx = cleaned_lower.find(other_needle.lower())
+                if other_idx >= 0:
+                    other_end = other_idx + len(other_needle)
+                    cleaned = (cleaned[:other_idx] + " " + cleaned[other_end:]).strip()
             return brand, " ".join(cleaned.split())
     return "", text
 
@@ -264,7 +389,6 @@ def _take_series(text: str) -> tuple[str, str, str]:
         if idx >= 0:
             end = idx + len(alias)
             cleaned = (text[:idx] + " " + text[end:]).strip()
-            # Drop sibling aliases for the same series (e.g. Immaculate + 爱咪咪)
             for other_alias, (other_series, _other_display) in _SERIES_ALIASES:
                 if other_series != series:
                     continue
@@ -285,11 +409,9 @@ def _take_serial(text: str) -> tuple[str, str | None, str]:
         serial = match.group("a")
         print_run = match.group("b")
     elif match.group("c"):
-        # /199编 → listing shows /199; keep volume in print_run
         serial = ""
         print_run = match.group("c")
     elif match.group("d"):
-        # 94编 → print-run only
         serial = ""
         print_run = match.group("d")
     else:
@@ -304,7 +426,6 @@ def _take_year(text: str) -> tuple[str, str, str]:
     if not match:
         return "", "", text
     year_raw = re.sub(r"\s+", "", match.group(1))
-    # Normalize 2025-26 / 2025/26 → ending year when possible
     year = year_raw
     parts = re.split(r"[-/]", year_raw)
     if len(parts) == 2 and parts[0].isdigit():
@@ -316,6 +437,49 @@ def _take_year(text: str) -> tuple[str, str, str]:
             year = end
     cleaned = (text[: match.start()] + " " + text[match.end() :]).strip()
     return year, year_raw, " ".join(cleaned.split())
+
+
+def _take_list(text: str, needles: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
+    """Pull known tokens (teams/nationalities) longest-first; leave order of first hits."""
+    found: list[str] = []
+    remaining = text
+    # Sort by length descending so 巴塞罗那 beats 巴萨 when both present as substrings
+    for needle in sorted(needles, key=len, reverse=True):
+        if needle in remaining:
+            found.append(needle)
+            remaining = remaining.replace(needle, " ")
+    # Stable unique, preserve first-seen order in original text
+    ordered: list[str] = []
+    for needle in needles:
+        if needle in found and needle not in ordered:
+            ordered.append(needle)
+    return tuple(ordered), " ".join(remaining.split())
+
+
+def _take_extras(text: str) -> tuple[tuple[str, ...], str]:
+    extras: list[str] = []
+    remaining = text
+    for phrase in _EXTRA_PHRASES:
+        if phrase in remaining:
+            # Normalize spaced SSP variant
+            label = "大比例SSP" if phrase in {"大比例 SSP", "大比例SSP"} else phrase
+            if label == "SSP" and any(e.startswith("大比例") for e in extras):
+                remaining = remaining.replace(phrase, " ", 1)
+                continue
+            if label not in extras:
+                extras.append(label)
+            remaining = remaining.replace(phrase, " ", 1)
+    return tuple(extras), " ".join(remaining.split())
+
+
+def _take_nicknames(text: str) -> tuple[tuple[str, ...], str]:
+    nicks: list[str] = []
+    remaining = text
+    for nick in _NICKNAMES:
+        if nick in remaining:
+            nicks.append(nick)
+            remaining = remaining.replace(nick, " ")
+    return tuple(nicks), " ".join(remaining.split())
 
 
 def _take_attributes(text: str) -> tuple[str, bool, tuple[str, ...], str]:
@@ -340,10 +504,12 @@ def _take_attributes(text: str) -> tuple[str, bool, tuple[str, ...], str]:
 
 
 def _is_blocked_player_token(name: str) -> bool:
-    raw = name.strip("·•")
+    raw = name.strip("·• ")
     if len(raw) < 2:
         return True
     if raw in _SERIES_ALIAS_TOKENS or raw in _PLAYER_NOISE_CN:
+        return True
+    if raw in _NATIONALITIES or raw in _TEAMS or raw in _NICKNAMES:
         return True
     if raw in {
         "物料",
@@ -360,9 +526,15 @@ def _is_blocked_player_token(name: str) -> bool:
         "铜平行",
         "银平行",
         "金平行",
+        "完美签",
+        "亲穿",
+        "镜面",
+        "球衣卡",
+        "变化版",
+        "队盒",
+        "手提",
     }:
         return True
-    # Long compound leftovers only (avoid short substring false positives)
     for noise in _PLAYER_NOISE_CN:
         if len(noise) >= 4 and noise in raw and noise != raw:
             return True
@@ -373,7 +545,6 @@ def _is_blocked_player_token(name: str) -> bool:
         return True
     if raw.upper() in _PLAYER_CODE_TOKENS:
         return True
-    # Block series English/display tokens case-insensitively
     for token in _SERIES_ALIAS_TOKENS:
         if token.lower() == lower:
             return True
@@ -381,14 +552,9 @@ def _is_blocked_player_token(name: str) -> bool:
 
 
 def _strip_player_prefixes(name: str) -> str:
-    """Drop leading parallel/set codes glued onto Latin player names.
-
-    Examples: ``Press Proof Pepe`` → ``Pepe``; ``PZ Jose Maria Gimenez`` →
-    ``Jose Maria Gimenez``; ``FIFA Gerard Pique`` → ``Gerard Pique``.
-    """
+    """Drop leading parallel/set codes glued onto Latin player names."""
     parts = name.split()
     while parts:
-        lowered = " ".join(parts).lower()
         stripped = False
         for phrase in _PLAYER_PREFIX_PHRASES:
             phrase_parts = phrase.split()
@@ -408,11 +574,7 @@ def _strip_player_prefixes(name: str) -> str:
 
 
 def _take_players(text: str) -> tuple[tuple[str, ...], str]:
-    """Extract player labels without guessing beyond tokens still in the title.
-
-    Prefer Latin player names when present; never treat series aliases / league
-    scene words / parallel codes (英超、革命、Press Proof、PZ、FIFA, …) as players.
-    """
+    """Extract player labels without guessing beyond tokens still in the title."""
     players: list[str] = []
     remaining = text
 
@@ -421,20 +583,54 @@ def _take_players(text: str) -> tuple[tuple[str, ...], str]:
         name = _strip_player_prefixes(raw_name)
         if not name or _is_blocked_player_token(name):
             continue
-        # Require at least first+last for Latin names, or a long single token
         parts = name.split()
-        if len(parts) == 1 and len(parts[0]) < 4:
-            continue
-        if len(parts) == 1 and parts[0].lower() in _PLAYER_BLOCK_EN:
-            continue
+        # Allow single Latin token when long enough (FERRAN) or ALLCAPS surname-like
+        if len(parts) == 1:
+            token = parts[0]
+            if len(token) < 4:
+                continue
+            if token.lower() in _PLAYER_BLOCK_EN or token.lower() in _EN_BRAND_BLOCK:
+                continue
         if name not in players:
             players.append(name)
         remaining = remaining.replace(match.group(0), " ")
 
     cn_players: list[str] = []
-    for match in _CN_NAME_RE.finditer(text):
+    # Prefer spaced CN full names ("费兰 托雷斯") before single tokens.
+    # Do NOT merge two full names on a dual-player card ("佩德罗 黄喜灿").
+    for match in _CN_SPACED_NAME_RE.finditer(remaining):
+        raw = match.group(1).strip()
+        bits = raw.split()
+        # Drop leading filler glued onto the name (e.g. 竞技场 凯文 德布劳内)
+        while bits and (
+            _is_blocked_player_token(bits[0])
+            or bits[0] in _TEAMS
+            or bits[0] in _NATIONALITIES
+        ):
+            bits = bits[1:]
+        if len(bits) < 2:
+            continue
+        if any(_is_blocked_player_token(b) for b in bits):
+            continue
+        if any(b in _TEAMS or b in _NATIONALITIES for b in bits):
+            continue
+        # Given+family usually has a short part (≤2); two ≥3 tokens stay separate.
+        if all(len(b) >= 3 for b in bits):
+            continue
+        joined = "·".join(bits)
+        if _is_blocked_player_token(joined):
+            continue
+        if joined not in cn_players:
+            cn_players.append(joined)
+        remaining = remaining.replace(match.group(0), " ")
+
+    for match in _CN_NAME_RE.finditer(remaining):
         name = match.group(0).strip("·•")
         if _is_blocked_player_token(name):
+            continue
+        # Skip fragments already covered by a spaced name
+        if any(name in p for p in cn_players):
+            remaining = remaining.replace(match.group(0), " ")
             continue
         if name not in cn_players:
             cn_players.append(name)
@@ -443,7 +639,6 @@ def _take_players(text: str) -> tuple[tuple[str, ...], str]:
     if not players:
         players = cn_players
     else:
-        # Keep Chinese names as secondary labels when English already chosen
         for name in cn_players:
             if name not in players:
                 players.append(name)
@@ -457,6 +652,15 @@ _PRODUCT_LINE_RE = re.compile(
 )
 
 
+def _strip_player_noise_tokens(text: str) -> str:
+    """Remove leftover filler tokens so spaced CN names are not glued to 队盒/etc."""
+    remaining = text
+    for noise in sorted(_PLAYER_NOISE_CN, key=len, reverse=True):
+        if noise in remaining:
+            remaining = remaining.replace(noise, " ")
+    return " ".join(remaining.split())
+
+
 def parse_identity_from_auction_title(title: str) -> CardIdentity:
     """Parse structured identity from auction_title. Empty fields stay empty."""
     if not title or not title.strip():
@@ -467,17 +671,25 @@ def parse_identity_from_auction_title(title: str) -> CardIdentity:
     brand, text = _take_brand(text)
     series, series_display, text = _take_series(text)
     serial, print_run, text = _take_serial(text)
+    nationalities, text = _take_list(text, _NATIONALITIES)
+    teams, text = _take_list(text, _TEAMS)
+    nicknames, text = _take_nicknames(text)
+    extras, text = _take_extras(text)
     attribute_form, signed, parallels, text = _take_attributes(text)
-    # Drop parallel/product-line labels so they cannot steal the player slot.
     text = " ".join(_PRODUCT_LINE_RE.sub(" ", text).split())
-    # Only extract player tokens when the title already looks structured.
-    # Avoid treating arbitrary Chinese phrases as player names.
-    # Include print_run: slash/solo forms (/99编, 94编) leave serial empty.
-    if year or brand or series or serial or print_run or attribute_form:
+    text = _strip_player_noise_tokens(text)
+    if year or brand or series or serial or print_run or attribute_form or extras:
         players, _rest = _take_players(text)
     else:
         players = ()
-    player_query = players[0] if players else ""
+    # Prefer Latin name as player_query when present (wall search / EN slot).
+    player_query = ""
+    for name in players:
+        if re.search(r"[A-Za-zÀ-ÖØ-öø-ÿ]", name):
+            player_query = name
+            break
+    if not player_query and players:
+        player_query = players[0]
 
     return CardIdentity(
         year=year,
@@ -487,6 +699,10 @@ def parse_identity_from_auction_title(title: str) -> CardIdentity:
         series_display=series_display or series,
         players=players,
         player_query=player_query,
+        teams=teams,
+        nationalities=nationalities,
+        nicknames=nicknames,
+        extras=extras,
         serial=serial,
         print_run=print_run,
         parallel=parallels,
@@ -529,6 +745,9 @@ def merge_identity(primary: CardIdentity, fallback: CardIdentity) -> CardIdentit
         players=players,
         player_query=pick(primary.player_query, fallback.player_query),
         teams=primary.teams or fallback.teams,
+        nationalities=primary.nationalities or fallback.nationalities,
+        nicknames=primary.nicknames or fallback.nicknames,
+        extras=primary.extras or fallback.extras,
         serial=pick(primary.serial, fallback.serial),
         print_run=primary.print_run if primary.print_run is not None else fallback.print_run,
         parallel=primary.parallel or fallback.parallel,

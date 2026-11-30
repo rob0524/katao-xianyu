@@ -155,3 +155,98 @@ def test_build_content_no_dashes_when_parsed():
     assert "20/99" not in content
     assert "商家编码" not in content
     assert "153882661" not in content
+
+
+def test_parse_ferrantorres_not_kakawow():
+    title = (
+        "2025-26 卡卡沃 KAKAWOW 队盒 费兰 托雷斯 巴塞罗那 巴萨 西班牙 "
+        "100编 物料 球衣卡 FERRAN 多图已拍看品"
+    )
+    identity = parse_identity_from_auction_title(title)
+    assert identity.brand == "KAKAWOW"
+    assert identity.player_query != "KAKAWOW"
+    assert "KAKAWOW" not in identity.players
+    assert (
+        "FERRAN" in identity.players
+        or identity.player_query == "FERRAN"
+        or any("费兰" in p for p in identity.players)
+    )
+    assert any("费兰" in p for p in identity.players)
+    assert "西班牙" in identity.nationalities
+    assert "巴塞罗那" in identity.teams or "巴萨" in identity.teams
+    assert identity.print_run == "100"
+    assert "球衣卡" in identity.extras
+    title_out = build_title(identity, fallback="154149147")
+    assert title_out.endswith("卡品如图 不退不换")
+    assert "KAKAWOW" in title_out
+    assert "费兰" in title_out or "FERRAN" in title_out
+
+
+def test_parse_mbeumo_not_incredible():
+    title = (
+        "2026 Futera Incredible 福特拉手提 Bryan Mbeumo 姆伯莫 布伦特福德 曼联 "
+        "喀麦隆 2/3编 超低编 物料切割 球衣 GU落场 收藏必备 瑕疵如图"
+    )
+    identity = parse_identity_from_auction_title(title)
+    assert identity.brand == "Futera"
+    assert identity.series == "Incredible"
+    assert identity.player_query != "Incredible"
+    assert "Incredible" not in identity.players
+    assert (
+        "Bryan Mbeumo" in identity.players
+        or identity.player_query == "Bryan Mbeumo"
+    )
+    assert "姆伯莫" in identity.players
+    assert "喀麦隆" in identity.nationalities
+    assert "布伦特福德" in identity.teams or "曼联" in identity.teams
+    assert identity.print_run == "3"
+    assert "超低编" in identity.extras or "物料切割" in identity.extras
+    title_out = build_title(identity, fallback="154412451")
+    assert title_out.endswith("卡品如图 不退不换")
+    assert "Incredible" in title_out
+    assert "Mbeumo" in title_out or "姆伯莫" in title_out
+
+
+def test_parse_dual_players_pedro_hwang():
+    title = (
+        "2023-24 Panini Impeccable Pedro Neto 佩德罗 黄喜灿 /99编 物料"
+    )
+    identity = parse_identity_from_auction_title(title)
+    assert "Pedro Neto" in identity.players or "Neto" in identity.player_query
+    assert "黄喜灿" in identity.players
+    title_out = build_title(identity, fallback="154489806")
+    assert "黄喜灿" in title_out
+    assert title_out.endswith("卡品如图 不退不换")
+
+
+def test_title_keeps_suffix_within_120():
+    title = (
+        "2023-24 Panini Immaculate Harry Kane 爱咪咪 英格兰 热刺 拜仁 凯恩 "
+        "签字 完美签 物料 亲穿 镜面 99编"
+    )
+    identity = parse_identity_from_auction_title(title)
+    title_out = build_title(identity, fallback="x")
+    assert len(title_out) <= 120
+    assert title_out.endswith("卡品如图 不退不换")
+    assert "/99" in title_out
+    assert "89/99" not in title_out
+    assert "完美签" in title_out or "亲穿" in title_out or "镜面" in title_out
+
+
+def test_savinho_title_sample_fields():
+    title = (
+        "2025 Topps Merlin 梅林 Savinho 萨维尼奥 巴西 曼城 签字 "
+        "patch球皮切割 物料 银折 大比例SSP"
+    )
+    identity = parse_identity_from_auction_title(title)
+    assert identity.brand == "Topps"
+    assert "Savinho" in identity.players or identity.player_query == "Savinho"
+    assert "萨维尼奥" in identity.players
+    assert "巴西" in identity.nationalities
+    assert "曼城" in identity.teams
+    assert "大比例SSP" in identity.extras or "patch球皮切割" in identity.extras
+    title_out = build_title(identity, fallback="154446334")
+    assert title_out.endswith("卡品如图 不退不换")
+    assert "Savinho" in title_out
+    assert "萨维尼奥" in title_out
+    assert len(title_out) <= 120

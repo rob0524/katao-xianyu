@@ -25,7 +25,10 @@ def test_build_title_from_identity_not_auction_watermark():
     assert "Pique" in title
     assert "/50" in title
     assert "39/50" not in title
-    assert len(title) <= 60
+    assert len(title) <= 120
+    assert title.endswith("卡品如图 不退不换")
+    # Case-insensitive EN dedupe: player_query wins over lowercase players entry
+    assert title.lower().count("gerard pique") == 1
 
 
 def test_build_content_omits_merchant_code_and_uses_print_run():

@@ -2,22 +2,16 @@
 
 from __future__ import annotations
 
+import re
+
 from katao_xianyu.domain.models import CardIdentity, WonCard
 
-_TITLE_MAX_CHARS = 60
+# User-set listing title budget (2026-11-30). Not a measured Goofish hard limit.
+_TITLE_MAX_CHARS = 120
+_TITLE_SUFFIX = "卡品如图 不退不换"
 
 # Keep wording here. Parsers stay in auction_title_parse.py.
-_TITLE_PARTS = (
-    "{year}",
-    "{brand}",
-    "{series}",
-    "{player}",
-    "{parallel}",
-    "{serial}",
-    "{feature}",
-    "{grading}",
-)
-
+# Content template unchanged (task 1.6 — title only for now).
 _CONTENT_TEMPLATE = """【商品说明】
 年份：{year}
 品牌：{brand}
@@ -32,19 +26,63 @@ _CONTENT_TEMPLATE = """【商品说明】
 """
 
 
-def _clip(text: str, max_chars: int = _TITLE_MAX_CHARS) -> str:
+def _clip_keep_suffix(text: str, *, suffix: str, max_chars: int) -> str:
     text = " ".join(text.split())
     if len(text) <= max_chars:
         return text
-    return text[: max_chars - 1].rstrip() + "…"
+    room = max_chars - len(suffix) - 1
+    if room < 8:
+        return suffix[:max_chars]
+    head = text[:room].rstrip(" …")
+    if " " in head:
+        head = head.rsplit(" ", 1)[0]
+    return f"{head} {suffix}"
+
+
+def _is_latin_name(name: str) -> bool:
+    return bool(re.search(r"[A-Za-zÀ-ÖØ-öø-ÿ]", name or ""))
 
 
 def _player_label(identity: CardIdentity) -> str:
+    """Content/player field — keep previous behaviour (player_query first)."""
     if identity.player_query:
         return identity.player_query.strip()
     if identity.players:
         return " ".join(identity.players)
     return ""
+
+
+def _player_en(identity: CardIdentity) -> str:
+    """All Latin player names (dual-player cards keep both)."""
+    seen: list[str] = []
+    seen_lower: set[str] = set()
+    if identity.player_query and _is_latin_name(identity.player_query):
+        q = identity.player_query.strip()
+        seen.append(q)
+        seen_lower.add(q.lower())
+    for name in identity.players:
+        if not _is_latin_name(name):
+            continue
+        cleaned = name.strip()
+        if cleaned.lower() in seen_lower:
+            continue
+        seen.append(cleaned)
+        seen_lower.add(cleaned.lower())
+    return " ".join(seen)
+
+
+def _player_cn_parts(identity: CardIdentity) -> list[str]:
+    out: list[str] = []
+    for name in identity.players:
+        if not _is_latin_name(name) and name not in out:
+            out.append(name)
+    if (
+        identity.player_query
+        and not _is_latin_name(identity.player_query)
+        and identity.player_query not in out
+    ):
+        out.insert(0, identity.player_query.strip())
+    return out
 
 
 def _parallel_label(identity: CardIdentity) -> str:
@@ -60,7 +98,6 @@ def print_run_label(identity: CardIdentity) -> str:
     if identity.print_run:
         run = str(identity.print_run).strip().replace("编", "")
         return f"/{run}" if run else ""
-    # Legacy only: "a/b" still in serial with no print_run field
     serial = (identity.serial or "").strip().replace("编", "")
     if "/" in serial:
         right = serial.split("/")[-1].strip().replace("编", "")
@@ -68,7 +105,27 @@ def print_run_label(identity: CardIdentity) -> str:
     return ""
 
 
+def _feature_parts(identity: CardIdentity) -> list[str]:
+    """签字/完美签/物料/亲穿 etc. Keep auction wording; do not invent."""
+    parts: list[str] = []
+    attr = (identity.attribute_form or "").strip()
+    if attr:
+        for token in attr.split():
+            if token and token not in parts:
+                parts.append(token)
+    elif identity.signed:
+        parts.append("签字")
+    for extra in identity.extras:
+        e = extra.strip()
+        if e and e not in parts:
+            parts.append(e)
+    return parts
+
+
 def _feature_label(identity: CardIdentity) -> str:
+    """Content feature line — same as before when only attribute_form/signed exist."""
+    if identity.extras:
+        return " ".join(_feature_parts(identity))
     if identity.signed or identity.attribute_form:
         return identity.attribute_form or "签字"
     return ""
@@ -89,11 +146,48 @@ def identity_copy_fields(identity: CardIdentity) -> dict[str, str]:
     }
 
 
+def _series_title_parts(identity: CardIdentity) -> tuple[str, str]:
+    """Return (series_main, series_nick) for the title slot order."""
+    series_id = (identity.series or "").strip()
+    series_display = (identity.series_display or series_id).strip()
+    if not series_id and not series_display:
+        return "", ""
+    display_is_cn = bool(series_display) and not _is_latin_name(series_display)
+    id_is_latin = bool(series_id) and _is_latin_name(series_id)
+    if id_is_latin and display_is_cn and series_display != series_id:
+        nick = series_display if series_display.endswith("系列") else f"{series_display}系列"
+        return series_id, nick
+    if series_display:
+        return series_display, ""
+    return series_id, ""
+
+
 def render_title(identity: CardIdentity, *, fallback: str = "球星卡") -> str:
-    fields = identity_copy_fields(identity)
-    parts = [fields[key.strip("{}")] for key in _TITLE_PARTS]
-    title = " ".join(p for p in parts if p)
-    return _clip(title) if title else _clip(fallback)
+    """Wall title format (2026-11-30). Skip empty fields; always end with suffix."""
+    year = identity.year_raw or identity.year or ""
+    brand = identity.brand or ""
+    series_main, series_nick = _series_title_parts(identity)
+    en = _player_en(identity)
+    cn_parts = _player_cn_parts(identity)
+    parts: list[str] = [
+        year,
+        brand,
+        series_main,
+        en,
+        series_nick,
+        " ".join(identity.nationalities),
+        " ".join(identity.teams),
+        " ".join(cn_parts),
+        " ".join(identity.nicknames),
+        " ".join(_feature_parts(identity)),
+        _parallel_label(identity),
+        print_run_label(identity),
+    ]
+    body = " ".join(p for p in parts if p)
+    if not body:
+        body = fallback
+    title = f"{body} {_TITLE_SUFFIX}".strip()
+    return _clip_keep_suffix(title, suffix=_TITLE_SUFFIX, max_chars=_TITLE_MAX_CHARS)
 
 
 def render_content(card: WonCard) -> str:

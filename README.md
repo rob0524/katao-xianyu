@@ -30,7 +30,7 @@ src/katao_xianyu/
 1. **identity**：优先 `runs/*/list.json`（若存在）；否则从 `auction_title` 解析 year/brand/series/player/编号/签字物料。解析不到的字段留空，不编造。  
 2. **图片**：优先 summary/list 已有 image；否则抓取 `https://www.cardhobby.com.cn/market/item/{id}` 的 `jqimg` 主图（墙补图同款路径）。再经 OpenCV 裁切去周边水印。  
 3. **回写文件**：`state/listing-drafts.json`（与防重用的 `listing-state.json` 分开）。`draft` / `prepare-image` / `create-unpublished` / `backfill` 成功后自动 upsert；也可用 `sync-wall-drafts` 全量重建（会保留 `source=backfill` 的老卡行）。  
-4. **文案**：`domain/listing_copy.py` 管标题/介绍模板；编号只写印量（`/99`），介绍不带商家编码；`outer_id` 仍传 itemId。
+4. **文案**：`domain/listing_copy.py` 管标题/介绍模板；标题上限 120 字、固定结尾「卡品如图 不退不换」；编号只写印量（`/99`），介绍不带商家编码；`outer_id` 仍传 itemId。
 
 `listing-drafts.json` 字段：
 
@@ -63,9 +63,13 @@ src/katao_xianyu/
 
 ```bash
 python -m katao_xianyu create-unpublished --id <itemId> --title-prefix ""
+# 墙上已定稿时，可覆盖标题/介绍/价格：
+python -m katao_xianyu create-unpublished --id <itemId> --title-prefix "" \
+  --title "…" --content "…" --price-yuan 438
 ```
 
 - 正式上架必须传 `--title-prefix ""`；默认仍加 `[测试]`。  
+- `--title` / `--content` / `--price-yuan` 可把墙上定稿原样喂进闲鱼（程序默认从结算现算，不读 listing-drafts）。  
 - 命令只输出**结构化 JSON**（成功/失败、闲鱼商品 ID、wall_draft），不回显 SDK 原始 stdout（避免 token 泄露）。  
 - 流程：裁图上传 → `create_product` → **`product_publish` 直接上架** → 写 `listing-state.json` 防重，并更新 `listing-drafts.json`。  
 - 只要建到闲管家「待发布」、不上架：加 `--no-publish`。  
@@ -100,8 +104,8 @@ python -m katao_xianyu create-unpublished --id 153912665 --title-prefix ""
 
 卡淘原图常有「拔脚」等周边水印，**禁止直接当闲鱼主图**。
 
-1. OpenCV 检出卡面（饱和度投影 + 轮廓，按约 2.5:3.5 收紧；横放转正）→ `state/crops/{id}.jpg`。底部「拔脚」类白字水印会尽量裁掉；裁后仍过重则报错不上传。已有缓存需 `--force` / `--force-crop` 才重裁。  
-2. 上传到 S3 兼容对象存储（`IMAGE_OSS_*`）得到公网 URL  
+1. OpenCV 检出卡面（饱和度投影 + 轮廓，按约 2.5:3.5 收紧；方向校验防竖卡被转横）→ `state/crops/{id}.jpg`。底部「拔脚」类白字水印会尽量裁掉；裁后仍过重则报错。`prepare-image --force` / `backfill --force` 在人工确认后可接受 watermark-heavy 结果。  
+2. **只有**加 `--upload` 才会上传 OSS；配了 OSS 也不会在本地重裁时自动覆盖 CDN。  
 3. `create-unpublished` **只**用裁切后的公网 URL；未配置 OSS 或裁切失败则报错，不回退原图  
 
 局限：水印若盖在**卡面正中**，裁切去不掉，需留空标注，不要硬编一张图。

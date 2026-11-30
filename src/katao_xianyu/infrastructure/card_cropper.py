@@ -85,21 +85,87 @@ def _aspect_score(width: float, height: float) -> float:
     return min(abs(aspect - _CARD_ASPECT), abs(aspect - (1.0 / _CARD_ASPECT)))
 
 
-def _normalize_card_orientation(crop: np.ndarray) -> np.ndarray:
-    """Rotate only when a landscape box looks like a sideways portrait card.
+def _is_portrait(img: np.ndarray) -> bool:
+    h, w = img.shape[:2]
+    return h >= w
 
-    True landscape designs (Impeccable Club History, etc.) stay landscape.
+
+def _upright_edge_score(crop: np.ndarray) -> float:
+    """Higher when vertical structure dominates (upright portrait text/edges).
+
+    Sideways cards put long edges / signature strokes horizontally.
     """
     h, w = crop.shape[:2]
-    if w <= h * 1.12:
+    if h < 16 or w < 16:
+        return 0.0
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    # Vertical edges (gx) strong ⇒ upright content; horizontal edges (gy) ⇒ sideways.
+    return float(np.mean(np.abs(gx))) - float(np.mean(np.abs(gy)))
+
+
+def _normalize_card_orientation(crop: np.ndarray) -> np.ndarray:
+    """Pick upright orientation; never silently flip a portrait card to landscape.
+
+    - Portrait crops stay portrait unless upright score clearly prefers a 90° turn
+      that remains portrait (rare; usually a no-op).
+    - Landscape crops may rotate to portrait when upright score + watermark improve.
+    - True landscape designs stay landscape when rotation does not help.
+    """
+    h, w = crop.shape[:2]
+    if min(h, w) < 16:
         return crop
-    rotated = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
-    # Prefer the orientation that looks less like white-logo-on-black-mat.
-    keep_score = watermark_mat_score(crop)
-    rot_score = watermark_mat_score(rotated)
-    if rot_score + 0.04 < keep_score:
-        return rotated
-    return crop
+
+    candidates = [crop]
+    cw = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
+    ccw = cv2.rotate(crop, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    candidates.extend([cw, ccw])
+
+    portrait_src = _is_portrait(crop)
+
+    def _score(img: np.ndarray) -> float:
+        # Strongly prefer keeping the source aspect class for portrait sources
+        # (Gimenez regression: do not accept landscape after a "helpful" rotate).
+        if portrait_src and not _is_portrait(img):
+            return -1e9
+        upright = _upright_edge_score(img)
+        wm = watermark_mat_score(img)
+        return upright - 2.5 * wm
+
+    best = max(candidates, key=_score)
+    # Landscape source: only rotate to portrait when clearly better.
+    if (not portrait_src) and _is_portrait(best):
+        if _score(best) < _score(crop) + 0.15:
+            return crop
+    return best
+
+
+def _match_cached_orientation(new_crop: np.ndarray, cached: np.ndarray) -> np.ndarray:
+    """When re-cropping, keep the same portrait/landscape class as the cache."""
+    if _is_portrait(new_crop) == _is_portrait(cached):
+        return new_crop
+    for flag in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+        rotated = cv2.rotate(new_crop, flag)
+        if _is_portrait(rotated) == _is_portrait(cached):
+            return rotated
+    raise CardCropError(
+        "re-crop flipped orientation vs cached crop "
+        f"(cached={'portrait' if _is_portrait(cached) else 'landscape'}, "
+        f"new={'portrait' if _is_portrait(new_crop) else 'landscape'}); "
+        "abort upload — restore cache or crop manually"
+    )
+
+
+def _pad_crop(crop: np.ndarray, image_bgr: np.ndarray, *, pad_frac: float = 0.02) -> np.ndarray:
+    """Add a thin border from the source so force crops do not clip serial digits."""
+    # We only have the cropped array here; pad by replicating edge pixels.
+    h, w = crop.shape[:2]
+    pad_y = max(2, int(round(h * pad_frac)))
+    pad_x = max(2, int(round(w * pad_frac)))
+    return cv2.copyMakeBorder(
+        crop, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_REPLICATE
+    )
 
 
 def _trim_to_card_aspect(crop: np.ndarray) -> np.ndarray:
@@ -195,8 +261,9 @@ def _crop_via_saturation_projection(image_bgr: np.ndarray) -> np.ndarray | None:
             return None
         return int(on[0]), int(on[-1]) + 1
 
-    row_span = _span(score.mean(axis=1), 0.35)
-    col_span = _span(score.mean(axis=0), 0.35)
+    # Slightly tighter threshold → less watermark/mat bleed into the box.
+    row_span = _span(score.mean(axis=1), 0.40)
+    col_span = _span(score.mean(axis=0), 0.40)
     if row_span is None or col_span is None:
         return None
     y0, y1 = row_span
@@ -204,13 +271,14 @@ def _crop_via_saturation_projection(image_bgr: np.ndarray) -> np.ndarray | None:
     bw, bh = x1 - x0, y1 - y0
     area_ratio = (bw * bh) / float(h * w)
     # Patch windows / jersey color blobs are colorful but tiny vs the real card.
-    if area_ratio < _MIN_SAT_AREA_RATIO or area_ratio > 0.85:
+    if area_ratio < _MIN_SAT_AREA_RATIO or area_ratio > 0.82:
         return None
     if not _aspect_ok(bw, bh) and _aspect_score(bw, bh) > 0.35:
         # Still accept if close after trim
         if _aspect_score(bw, bh) > 0.55:
             return None
-    pad = 4
+    # Minimal pad — prefer tight card edges over mat/watermark bleed.
+    pad = 2
     x0 = max(0, x0 - pad)
     y0 = max(0, y0 - pad)
     x1 = min(w, x1 + pad)
@@ -255,13 +323,13 @@ def _crop_via_edges(image_bgr: np.ndarray) -> np.ndarray | None:
         # Preview the axis-aligned crop: penalize seller logo on dark mat under the card.
         preview = image_bgr[y : y + bh, x : x + bw]
         wm = watermark_mat_score(preview)
-        # Soft penalty under the reject threshold so a slightly larger clean card
-        # beats a tight crop that only covers the jersey/patch window.
+        # Stronger watermark penalty so loose boxes that swallow mat logos lose.
         if wm <= _WATERMARK_MAT_SCORE_MAX:
-            wm_pen = 0.6 * wm
+            wm_pen = 1.2 * wm
         else:
-            wm_pen = 2.5 * wm
-        score = ratio - 0.35 * dist - 0.8 * aspect_pen - wm_pen
+            wm_pen = 3.5 * wm
+        # Mild preference for tighter boxes once aspect/wm look right.
+        score = ratio - 0.35 * dist - 0.8 * aspect_pen - wm_pen - 0.05 * max(0.0, ratio - 0.45)
         is_quad = len(approx) == 4 and cv2.isContourConvex(approx)
         if is_quad:
             score += 0.08
@@ -277,7 +345,10 @@ def _crop_via_edges(image_bgr: np.ndarray) -> np.ndarray | None:
 
 
 def detect_and_crop_card(
-    image_bgr: np.ndarray, *, allow_watermark_heavy: bool = False
+    image_bgr: np.ndarray,
+    *,
+    allow_watermark_heavy: bool = False,
+    pad_edges: bool = False,
 ) -> np.ndarray:
     """Detect the dominant card rectangle and return a cropped BGR image."""
     if image_bgr is None or image_bgr.size == 0:
@@ -313,14 +384,15 @@ def detect_and_crop_card(
         # Skip logo-on-mat crops unless caller explicitly allows them.
         if wm > _WATERMARK_MAT_SCORE_MAX and not allow_watermark_heavy:
             continue
-        # Prefer card-like aspect + clean mat; mild preference for covering enough of the frame.
-        score = -aspect_pen - 3.0 * max(0.0, wm - 0.04) + 0.55 * area_ratio
+        # Prefer clean mat + card aspect; slight preference against overly loose boxes.
+        score = -aspect_pen - 3.5 * max(0.0, wm - 0.04) + 0.45 * area_ratio
         scored.append((score, crop))
 
     if not scored:
         raise CardCropError(
             "no credible card crop (candidates too small or watermark-heavy); "
-            "refuse partial patch-window crops; use backfill --force only after human review"
+            "refuse partial patch-window crops; use prepare-image/backfill --force "
+            "only after human review"
         )
 
     scored.sort(key=lambda t: t[0], reverse=True)
@@ -334,13 +406,16 @@ def detect_and_crop_card(
     if wm > _WATERMARK_MAT_SCORE_MAX and not allow_watermark_heavy:
         raise CardCropError(
             f"crop still looks watermark-heavy (mat_score={wm:.3f}); "
-            "re-check source or crop manually (backfill --force accepts after human review)"
+            "re-check source or crop manually (prepare-image/backfill --force "
+            "accepts after human review)"
         )
     if wm > _WATERMARK_MAT_SCORE_MAX and allow_watermark_heavy:
         log.warning(
             "accepting watermark-heavy crop (mat_score=%.3f) because allow_watermark_heavy=True",
             wm,
         )
+    if pad_edges:
+        best = _pad_crop(best, image_bgr, pad_frac=0.025)
     return best
 
 
@@ -378,10 +453,19 @@ class OpenCvCardCropper:
         if out.is_file() and not self._force and out.stat().st_size > 0:
             return out
 
+        cached = None
+        if out.is_file() and out.stat().st_size > 0:
+            cached = cv2.imread(str(out))
+
         image = download_image(source_url)
         cropped = detect_and_crop_card(
-            image, allow_watermark_heavy=self._allow_watermark_heavy
+            image,
+            allow_watermark_heavy=self._allow_watermark_heavy,
+            # Force path: leave a thin border so serial digits (06/99) are not clipped.
+            pad_edges=bool(self._allow_watermark_heavy or self._force),
         )
+        if cached is not None and cached.size > 0:
+            cropped = _match_cached_orientation(cropped, cached)
         ok = cv2.imwrite(str(out), cropped, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         if not ok or not out.is_file():
             raise CardCropError(f"failed to write crop file: {out}")
