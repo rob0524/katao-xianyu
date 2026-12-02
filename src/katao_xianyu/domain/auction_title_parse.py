@@ -171,6 +171,7 @@ _TEAMS: tuple[str, ...] = (
     "本菲卡",
     "里斯本竞技",
     "阿贾克斯",
+    "埃因霍温",
     "PSG",
 )
 
@@ -198,6 +199,9 @@ _PLAYER_NOISE_CN: frozenset[str] = frozenset(
         "法甲",
         "欧冠",
         "欧联",
+        "欧战",
+        "欧洲杯",
+        "法国欧洲杯",
         "世界杯",
         "二娃",
         "特卡",
@@ -242,6 +246,14 @@ _PLAYER_NOISE_CN: frozenset[str] = frozenset(
         "普签",
         "足球球星卡",
         "球星卡",
+        "镭射签",
+        "镭射折",
+        "青折",
+        "橙折",
+        "绿折",
+        "蓝折",
+        "金折",
+        "银折",
     }
 )
 
@@ -288,7 +300,7 @@ _PLAYER_CODE_TOKENS: frozenset[str] = frozenset(
 )
 
 # Known auction nicknames → nicknames field (not primary player).
-_NICKNAMES: frozenset[str] = frozenset({"丁丁", "二娃"})
+_NICKNAMES: frozenset[str] = frozenset({"丁丁", "二娃", "小鹿斑比", "佩剑"})
 
 # Longest-first extras kept verbatim from auction title.
 _EXTRA_PHRASES: tuple[str, ...] = (
@@ -306,10 +318,16 @@ _EXTRA_PHRASES: tuple[str, ...] = (
     "球衣卡",
     "GU落场",
     "超低编",
+    "镭射签",
+    "镭射折",
     "尾编",
     "普签",
     "亲穿",
     "镜面",
+    "青折",
+    "橙折",
+    "绿折",
+    "蓝折",
     "双窗",
     "大窗",
     "双人",
@@ -540,7 +558,8 @@ def _take_extras(text: str) -> tuple[tuple[str, ...], str]:
 def _take_nicknames(text: str) -> tuple[tuple[str, ...], str]:
     nicks: list[str] = []
     remaining = text
-    for nick in _NICKNAMES:
+    # Longest first so 小鹿斑比 wins over 小鹿.
+    for nick in sorted(_NICKNAMES, key=len, reverse=True):
         if nick in remaining:
             nicks.append(nick)
             remaining = remaining.replace(nick, " ")
@@ -687,13 +706,11 @@ def _take_players(
             continue
         if any(b in _TEAMS or b in _NATIONALITIES for b in bits):
             continue
-        # Merge given+family. On dual cards, only merge when a short part remains
-        # (费兰 托雷斯); never glue two full surnames (佩德罗 黄喜灿).
-        if dual_card and all(len(b) >= 3 for b in bits):
+        # Merge given+family when a short given name remains (费兰 托雷斯 / 凯文 德布劳内).
+        # Never glue two full ≥3-char labels (佩德罗 黄喜灿 / 穆夏拉 穆西亚拉).
+        if len(bits) != 2 or min(len(b) for b in bits) >= 3:
             continue
-        if (not dual_card) and len(bits) == 2:
-            pass  # 贡萨洛 拉莫斯 / 凯文 德布劳内
-        elif all(len(b) >= 3 for b in bits):
+        if dual_card and all(len(b) >= 3 for b in bits):
             continue
         joined = "·".join(bits)
         if _is_blocked_player_token(joined):
@@ -739,6 +756,30 @@ def _strip_player_noise_tokens(text: str) -> str:
     return " ".join(remaining.split())
 
 
+def _clean_glued_player_name(name: str) -> str:
+    """Peel noise/team/nick bits off spaced or ·-joined CN player tokens."""
+    raw = (name or "").strip()
+    if not raw:
+        return ""
+    if re.search(r"[A-Za-zÀ-ÖØ-öø-ÿ]", raw):
+        return "" if _is_blocked_player_token(raw) else raw
+    bits = [b for b in re.split(r"[·•\s]+", raw) if b]
+    cleaned: list[str] = []
+    for bit in bits:
+        if bit in _PLAYER_NOISE_CN or bit in _TEAMS or bit in _NATIONALITIES:
+            continue
+        if bit in _NICKNAMES:
+            continue
+        if _is_blocked_player_token(bit):
+            continue
+        cleaned.append(bit)
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        return cleaned[0]
+    return "·".join(cleaned)
+
+
 def parse_identity_from_auction_title(title: str) -> CardIdentity:
     """Parse structured identity from auction_title. Empty fields stay empty."""
     if not title or not title.strip():
@@ -762,6 +803,11 @@ def parse_identity_from_auction_title(title: str) -> CardIdentity:
         players, _rest = _take_players(text, dual_card=dual_card)
     else:
         players = ()
+    players = tuple(
+        cleaned
+        for cleaned in (_clean_glued_player_name(p) for p in players)
+        if cleaned
+    )
     # Prefer Latin name as player_query when present (wall search / EN slot).
     player_query = ""
     for name in players:

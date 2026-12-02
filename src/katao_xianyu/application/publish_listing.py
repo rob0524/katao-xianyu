@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from katao_xianyu.application.ports import GoofishPort, ListingStateStore
+from katao_xianyu.domain.listing_copy import validate_listing_copy
 from katao_xianyu.domain.models import ListingDraft, PublishRecord, PublishStatus
 
 
@@ -60,6 +61,8 @@ def draft_to_product_payload(
         raise ValueError("GOOFISH_CHANNEL_CAT_ID is empty; run probe categories first")
     if not shop.user_name:
         raise ValueError("GOOFISH_SHOP_USER is empty")
+    # publish_shop.title ≤60 (CJK=2); fail before API.
+    validate_listing_copy(title, draft.content)
 
     payload: dict[str, Any] = {
         "item_biz_type": shop.item_biz_type,

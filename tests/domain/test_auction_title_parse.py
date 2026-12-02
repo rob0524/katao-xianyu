@@ -1,4 +1,5 @@
 from katao_xianyu.domain.auction_title_parse import parse_identity_from_auction_title
+from katao_xianyu.domain.listing_copy import goofish_len
 from katao_xianyu.domain.title import build_content, build_title
 
 
@@ -177,7 +178,7 @@ def test_parse_ferrantorres_not_kakawow():
     assert identity.print_run == "100"
     assert "球衣卡" in identity.extras
     title_out = build_title(identity, fallback="154149147")
-    assert title_out.endswith("卡品如图 不退不换")
+    assert goofish_len(title_out) <= 60
     assert "KAKAWOW" in title_out
     assert "费兰" in title_out or "FERRAN" in title_out
 
@@ -202,7 +203,7 @@ def test_parse_mbeumo_not_incredible():
     assert identity.print_run == "3"
     assert "超低编" in identity.extras or "物料切割" in identity.extras
     title_out = build_title(identity, fallback="154412451")
-    assert title_out.endswith("卡品如图 不退不换")
+    assert goofish_len(title_out) <= 60
     assert "Incredible" in title_out
     assert "Mbeumo" in title_out or "姆伯莫" in title_out
 
@@ -224,7 +225,7 @@ def test_parse_dual_players_pedro_hwang():
     title_out = build_title(identity, fallback="154489806")
     assert "黄喜灿" in title_out
     assert "双人" not in title_out or title_out.index("黄喜灿") < title_out.index("双人")
-    assert title_out.endswith("卡品如图 不退不换")
+    assert goofish_len(title_out) <= 60
 
 
 def test_parse_ramos_rejects_road_and_tail_noise():
@@ -292,18 +293,19 @@ def test_football_star_card_not_player():
     assert "Messi" in identity.players or "梅西" in identity.players
 
 
-def test_title_keeps_suffix_within_120():
+def test_title_within_goofish_budget_keeps_core_fields():
     title = (
         "2023-24 Panini Immaculate Harry Kane 爱咪咪 英格兰 热刺 拜仁 凯恩 "
         "签字 完美签 物料 亲穿 镜面 99编"
     )
     identity = parse_identity_from_auction_title(title)
     title_out = build_title(identity, fallback="x")
-    assert len(title_out) <= 120
-    assert title_out.endswith("卡品如图 不退不换")
+    assert goofish_len(title_out) <= 60
     assert "/99" in title_out
     assert "89/99" not in title_out
-    assert "完美签" in title_out or "亲穿" in title_out or "镜面" in title_out
+    assert "凯恩" in title_out
+    # Extras may be dropped under the 60 budget; still parse into identity.
+    assert "完美签" in identity.extras or "亲穿" in identity.extras or "镜面" in identity.extras
 
 
 def test_savinho_title_sample_fields():
@@ -319,7 +321,7 @@ def test_savinho_title_sample_fields():
     assert "曼城" in identity.teams
     assert "大比例SSP" in identity.extras or "patch球皮切割" in identity.extras
     title_out = build_title(identity, fallback="154446334")
-    assert title_out.endswith("卡品如图 不退不换")
+    assert goofish_len(title_out) <= 60
     assert "Savinho" in title_out
     assert "萨维尼奥" in title_out
-    assert len(title_out) <= 120
+

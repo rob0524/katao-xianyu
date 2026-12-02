@@ -6,12 +6,14 @@ import re
 
 from katao_xianyu.domain.models import CardIdentity, WonCard
 
-# User-set listing title budget (2026-11-30). Not a measured Goofish hard limit.
-_TITLE_MAX_CHARS = 120
+# Goofish publish_shop.title hard limit (2026-12-01 measured): CJK counts as 2.
+_TITLE_MAX = 60
+_CONTENT_MAX = 5000
+_CONTENT_MIN = 5
+# Optional trailing sales phrase — dropped first when over budget.
 _TITLE_SUFFIX = "卡品如图 不退不换"
 
-# Keep wording here. Parsers stay in auction_title_parse.py.
-# Content template unchanged (task 1.6 — title only for now).
+# Content template kept from 08d59c9 (intro redesign not approved yet).
 _CONTENT_TEMPLATE = """【商品说明】
 年份：{year}
 品牌：{brand}
@@ -26,17 +28,41 @@ _CONTENT_TEMPLATE = """【商品说明】
 """
 
 
-def _clip_keep_suffix(text: str, *, suffix: str, max_chars: int) -> str:
-    text = " ".join(text.split())
-    if len(text) <= max_chars:
-        return text
-    room = max_chars - len(suffix) - 1
-    if room < 8:
-        return suffix[:max_chars]
-    head = text[:room].rstrip(" …")
-    if " " in head:
-        head = head.rsplit(" ", 1)[0]
-    return f"{head} {suffix}"
+def goofish_len(text: str) -> int:
+    """闲管家计字：编码大于 127 的字符计 2，其余计 1。"""
+    return sum(2 if ord(ch) > 127 else 1 for ch in (text or ""))
+
+
+def goofish_clip(text: str, max_len: int = _TITLE_MAX) -> str:
+    out: list[str] = []
+    used = 0
+    for ch in text or "":
+        add = 2 if ord(ch) > 127 else 1
+        if used + add > max_len:
+            break
+        out.append(ch)
+        used += add
+    return "".join(out).rstrip()
+
+
+def validate_listing_copy(title: str, content: str) -> None:
+    """Raise ValueError if title/content break Goofish limits."""
+    title = title or ""
+    content = content or ""
+    tlen = goofish_len(title)
+    if not (1 <= tlen <= _TITLE_MAX):
+        raise ValueError(
+            f"title goofish_len={tlen} out of 1..{_TITLE_MAX}: {title!r}"
+        )
+    clen = goofish_len(content)
+    if not (_CONTENT_MIN <= clen <= _CONTENT_MAX):
+        raise ValueError(
+            f"content goofish_len={clen} out of {_CONTENT_MIN}..{_CONTENT_MAX}"
+        )
+
+
+def _norm_spaces(text: str) -> str:
+    return " ".join((text or "").split())
 
 
 def _is_latin_name(name: str) -> bool:
@@ -162,32 +188,118 @@ def _series_title_parts(identity: CardIdentity) -> tuple[str, str]:
     return series_id, ""
 
 
+def _join_parts(parts: list[str]) -> str:
+    return _norm_spaces(" ".join(p for p in parts if p))
+
+
+def _shorten_series(series: str) -> str:
+    words = series.split()
+    if len(words) <= 1:
+        return series
+    fillers = {"the", "collection", "series", "edition", "soccer", "football", "ucl"}
+    kept = [w for w in words if w.lower() not in fillers]
+    if kept and len(kept) < len(words):
+        return " ".join(kept)
+    return " ".join(words[:-1])
+
+
 def render_title(identity: CardIdentity, *, fallback: str = "球星卡") -> str:
-    """Wall title format (2026-11-30). Skip empty fields; always end with suffix."""
+    """08d59c9 field order, compressed to Goofish ≤60 (drop low-priority slots first)."""
     year = identity.year_raw or identity.year or ""
     brand = identity.brand or ""
     series_main, series_nick = _series_title_parts(identity)
     en = _player_en(identity)
-    cn_parts = _player_cn_parts(identity)
-    parts: list[str] = [
-        year,
-        brand,
-        series_main,
-        en,
-        series_nick,
-        " ".join(identity.nationalities),
-        " ".join(identity.teams),
-        " ".join(cn_parts),
-        " ".join(identity.nicknames),
-        " ".join(_feature_parts(identity)),
-        _parallel_label(identity),
-        print_run_label(identity),
-    ]
-    body = " ".join(p for p in parts if p)
-    if not body:
-        body = fallback
-    title = f"{body} {_TITLE_SUFFIX}".strip()
-    return _clip_keep_suffix(title, suffix=_TITLE_SUFFIX, max_chars=_TITLE_MAX_CHARS)
+    cn_parts = list(_player_cn_parts(identity))
+    teams = list(identity.teams)
+    nationalities = list(identity.nationalities)
+    nicknames = list(identity.nicknames)
+    features = list(_feature_parts(identity))
+    parallel = _parallel_label(identity)
+    serial = print_run_label(identity)
+    include_suffix = False  # 60 budget: sales phrase stays in content, not title
+    include_en = True
+    include_series_nick = True
+
+    def compose() -> str:
+        parts: list[str] = [
+            year,
+            brand,
+            series_main,
+            en if include_en else "",
+            series_nick if include_series_nick else "",
+            " ".join(nationalities),
+            " ".join(teams),
+            " ".join(cn_parts),
+            " ".join(nicknames),
+            " ".join(features),
+            parallel,
+            serial,
+        ]
+        body = _join_parts(parts)
+        if not body:
+            body = fallback
+        if include_suffix:
+            return _join_parts([body, _TITLE_SUFFIX])
+        return body
+
+    title = compose()
+
+    # Drop order (low → high). Never drop all CN player names while any remain.
+    while goofish_len(title) > _TITLE_MAX and include_suffix:
+        include_suffix = False
+        title = compose()
+
+    while goofish_len(title) > _TITLE_MAX and nicknames:
+        nicknames.pop()
+        title = compose()
+
+    while goofish_len(title) > _TITLE_MAX and nationalities:
+        nationalities.pop()
+        title = compose()
+
+    while goofish_len(title) > _TITLE_MAX and include_series_nick:
+        include_series_nick = False
+        title = compose()
+
+    while goofish_len(title) > _TITLE_MAX and teams:
+        teams.pop()
+        title = compose()
+
+    while goofish_len(title) > _TITLE_MAX and parallel:
+        parallel = ""
+        title = compose()
+
+    while goofish_len(title) > _TITLE_MAX and len(features) > 1:
+        features.pop()  # keep primary 签字/球衣
+        title = compose()
+
+    while (
+        goofish_len(title) > _TITLE_MAX
+        and series_main
+        and series_main != _shorten_series(series_main)
+    ):
+        series_main = _shorten_series(series_main)
+        title = compose()
+
+    # Drop EN only after optional sell-side tokens — keep CN+EN when budget allows.
+    while goofish_len(title) > _TITLE_MAX and include_en and cn_parts:
+        include_en = False
+        title = compose()
+
+    while goofish_len(title) > _TITLE_MAX and include_en:
+        include_en = False
+        title = compose()
+
+    while goofish_len(title) > _TITLE_MAX and features:
+        features.pop()
+        title = compose()
+
+    title = _norm_spaces(title)
+    if goofish_len(title) > _TITLE_MAX:
+        # Prefer clipping from the left of optional middle — hard clip whole string.
+        title = goofish_clip(title, _TITLE_MAX)
+        title = _norm_spaces(title)
+    return title or goofish_clip(fallback, _TITLE_MAX)
 
 
 def render_content(card: WonCard) -> str:

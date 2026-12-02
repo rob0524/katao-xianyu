@@ -1,3 +1,4 @@
+from katao_xianyu.domain.listing_copy import goofish_len
 from katao_xianyu.domain.models import CardIdentity, WonCard
 from katao_xianyu.domain.pricing import suggest_price_fen
 from katao_xianyu.domain.title import build_content, build_title
@@ -25,8 +26,7 @@ def test_build_title_from_identity_not_auction_watermark():
     assert "Pique" in title
     assert "/50" in title
     assert "39/50" not in title
-    assert len(title) <= 120
-    assert title.endswith("卡品如图 不退不换")
+    assert goofish_len(title) <= 60
     # Case-insensitive EN dedupe: player_query wins over lowercase players entry
     assert title.lower().count("gerard pique") == 1
 
