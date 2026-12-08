@@ -21,7 +21,7 @@ _CONTENT_TEMPLATE = """【商品说明】
 球员：{player}{team_line}{serial_line}{parallel_line}{feature_line}{grading_line}
 
 【品相】
-如图所示，细节请看图。有疑问先沟通再下单。
+卡品如图，不退不换。如图所示，细节请看图。有疑问先沟通再下单。
 
 【发货】
 付款后尽快发出，支持闲鱼物流。

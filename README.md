@@ -30,7 +30,7 @@ src/katao_xianyu/
 1. **identity**：优先 `runs/*/list.json`（若存在）；否则从 `auction_title` 解析 year/brand/series/player/编号/签字物料。解析不到的字段留空，不编造。  
 2. **图片**：优先 summary/list 已有 image；否则抓取 `https://www.cardhobby.com.cn/market/item/{id}` 的 `jqimg` 主图（墙补图同款路径）。再经 OpenCV 裁切去周边水印。  
 3. **回写文件**：`state/listing-drafts.json`（与防重用的 `listing-state.json` 分开）。`draft` / `prepare-image` / `create-unpublished` / `backfill` 成功后自动 upsert；也可用 `sync-wall-drafts` 全量重建（会保留 `source=backfill` 的老卡行）。  
-4. **文案**：`domain/listing_copy.py` 管标题/介绍模板；标题上限 120 字、固定结尾「卡品如图 不退不换」；编号只写印量（`/99`），介绍不带商家编码；`outer_id` 仍传 itemId。
+4. **文案**：`domain/listing_copy.py` 管标题/介绍模板；标题上限 **60**（闲管家计字，中文算 2）；「卡品如图，不退不换」写在描述里；编号只写印量（`/99`），介绍不带商家编码；`outer_id` 仍传 itemId。
 
 `listing-drafts.json` 字段：
 
@@ -73,7 +73,21 @@ python -m katao_xianyu create-unpublished --id <itemId> --title-prefix "" \
 - 命令只输出**结构化 JSON**（成功/失败、闲鱼商品 ID、wall_draft），不回显 SDK 原始 stdout（避免 token 泄露）。  
 - 流程：裁图上传 → `create_product` → **`product_publish` 直接上架** → 写 `listing-state.json` 防重，并更新 `listing-drafts.json`。  
 - 只要建到闲管家「待发布」、不上架：加 `--no-publish`。  
-- Goofish 上架接口是异步的，App / 闲鱼侧可见可能稍有延迟。
+- Goofish 上架接口是异步的，App / 闲鱼侧可见可能稍有延迟。  
+- 已有 `goofish_product_id` 的记录重试时只补上架，不再 `create_product`。
+
+## 周转改价
+
+上架起价 = 成交价 × 1.5。每满 48 小时仍无相关订单，售价 × 0.9，不低于成本地板（默认就是成交价，可用 `COST_FLOOR_EXTRA_FEN` 加一截）。满 7 天仍无订单则下架。有待付款/已付款订单时冻结，不改价也不下架。
+
+```bash
+python -m katao_xianyu scan-aging --dry-run
+python -m katao_xianyu scan-aging
+python -m katao_xianyu scan-aging --id 153912665
+python -m katao_xianyu scan-aging --dry-run --now 2026-12-15T10:00:00+08:00
+```
+
+建议每小时跑一次。同一 48 小时窗口重复跑不会连打两次九折。`--dry-run` 只打印计划，不改线上、不写状态。
 
 ## 快速开始
 
@@ -121,6 +135,7 @@ python -m katao_xianyu create-unpublished --id 153912665 --title-prefix ""
 - `GOOFISH_CHANNEL_CAT_ID` / `GOOFISH_SP_BIZ_TYPE`：Phase 0 `probe --categories` 后写入
 - `IMAGE_OSS_*`：裁切图公网托管（发布前必填）
 - `PRICE_MARKUP_RATIO`：现网 1.5，不要随便改
+- `REPRICE_INTERVAL_HOURS` / `REPRICE_DISCOUNT` / `AGING_DOWN_SHELF_DAYS` / `COST_FLOOR_EXTRA_FEN`：周转改价
 
 ## 测试
 

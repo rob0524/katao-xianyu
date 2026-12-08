@@ -131,3 +131,63 @@ def test_create_ok_but_publish_fails_keeps_product_id():
     assert result.record.status == PublishStatus.PUBLISH_FAILED
     assert result.record.goofish_product_id == "pid-9"
     assert "shelf denied" in result.record.error
+
+
+def test_publish_failed_with_product_id_retries_publish_only():
+    state = _FakeState()
+    state.upsert(
+        PublishRecord(
+            external_id="1",
+            status=PublishStatus.PUBLISH_FAILED,
+            goofish_product_id="pid-9",
+            title="Hello",
+            price_fen=1000,
+        )
+    )
+    gf = _FakeGoofish({"code": 0, "msg": "OK", "data": {"product_id": "other"}})
+    result = PublishListing(gf, state, _shop()).execute(_draft())
+    assert result.ok
+    assert result.reused
+    assert gf.create_calls == []
+    assert len(gf.publish_calls) == 1
+    assert result.record.status == PublishStatus.LISTED
+    assert result.record.goofish_product_id == "pid-9"
+    assert result.record.listed_at.endswith("+08:00")
+    assert result.record.price_tier == 0
+    assert result.record.current_price_fen == 1000
+    assert result.record.hammer_fen == 800
+
+
+def test_confirmed_with_product_id_does_not_create():
+    state = _FakeState()
+    state.upsert(
+        PublishRecord(
+            external_id="1",
+            status=PublishStatus.CONFIRMED,
+            goofish_product_id="pid-keep",
+            price_fen=1000,
+        )
+    )
+    gf = _FakeGoofish({"code": 0, "msg": "OK", "data": {"product_id": "new"}})
+    result = PublishListing(gf, state, _shop()).execute(_draft())
+    assert result.ok
+    assert gf.create_calls == []
+    assert gf.publish_calls[0]["product_id"] == "pid-keep"
+
+
+def test_force_still_does_not_create_when_product_exists():
+    state = _FakeState()
+    state.upsert(
+        PublishRecord(
+            external_id="1",
+            status=PublishStatus.LISTED,
+            goofish_product_id="pid-9",
+            price_fen=1000,
+        )
+    )
+    gf = _FakeGoofish({"code": 0, "msg": "OK", "data": {"product_id": "new"}})
+    result = PublishListing(gf, state, _shop()).execute(_draft(), force=True)
+    assert result.ok
+    assert result.reused
+    assert gf.create_calls == []
+    assert gf.publish_calls == []

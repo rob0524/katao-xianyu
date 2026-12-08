@@ -57,3 +57,7 @@ def test_build_content_omits_merchant_code_and_uses_print_run():
 def test_suggest_price_never_below_cost():
     assert suggest_price_fen(10000, markup_ratio=1.35) >= 10000
     assert suggest_price_fen(10000, markup_ratio=0.5) == 10000
+
+
+def test_suggest_price_default_markup_is_one_point_five():
+    assert suggest_price_fen(10000) == 15000
