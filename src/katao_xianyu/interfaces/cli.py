@@ -234,7 +234,8 @@ def cmd_prepare_image(args: argparse.Namespace, settings: Settings) -> int:
             "listing_drafts_path": str(settings.listing_drafts_path),
             "note": (
                 "Open local_path to verify crop (seller watermark around edges should be gone). "
-                "Center-of-card watermarks are not removed."
+                "Center-of-card watermarks are not removed. "
+                "Abnormal aspect crops are refused for manual review."
             ),
         }
     )

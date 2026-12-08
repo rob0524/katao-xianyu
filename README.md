@@ -104,7 +104,7 @@ python -m katao_xianyu create-unpublished --id 153912665 --title-prefix ""
 
 卡淘原图常有「拔脚」等周边水印，**禁止直接当闲鱼主图**。
 
-1. OpenCV 检出卡面（饱和度投影 + 轮廓，按约 2.5:3.5 收紧；方向校验防竖卡被转横）→ `state/crops/{id}.jpg`。底部「拔脚」类白字水印会尽量裁掉；裁后仍过重则报错。`prepare-image --force` / `backfill --force` 在人工确认后可接受 watermark-heavy 结果。  
+1. OpenCV 检出卡面（饱和度投影 + 卡面掩膜 + 轮廓；方向校验防竖卡被转横）→ `state/crops/{id}.jpg`。框略留边，避免切掉卡缘；卡外的「拔脚」类白字和绿/黑布边会剥掉。裁完宽高比明显不像 2.5:3.5（竖或横）则报错，不上传。`prepare-image --force` / `backfill --force` 在人工确认后可接受 watermark-heavy 结果，但异常宽高比仍然拒绝。  
 2. **只有**加 `--upload` 才会上传 OSS；配了 OSS 也不会在本地重裁时自动覆盖 CDN。  
 3. `create-unpublished` **只**用裁切后的公网 URL；未配置 OSS 或裁切失败则报错，不回退原图  
 
