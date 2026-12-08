@@ -1,4 +1,10 @@
-"""Card-face crop: drop seller edge watermarks; keep only the trading-card rectangle."""
+"""Card-face crop: keep the whole card, drop seller mat and edge ink.
+
+A near-miss aspect is left slightly loose (宁可多留一点边). A box that is not
+close to 2.5:3.5 in either orientation is refused for manual review instead of
+being sliced into a fake card ratio. Translucent CardHobby type across the
+middle of the print is not inpainted — that eats real ink.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +20,8 @@ log = logging.getLogger(__name__)
 # Standard sports card ≈ 2.5" × 3.5" (portrait width/height).
 _CARD_ASPECT = 2.5 / 3.5  # ≈ 0.714
 _ASPECT_TOL = 0.22
+# Final gate. Wider than this is a failed quad/rotation, not a card to upload.
+_ASPECT_REJECT = 0.12
 # Bottom strip: white ink on dark mat → seller logo like 「拔脚怒射」.
 # (Pure white card panels, e.g. Impeccable签名区, must not trip this.)
 _WATERMARK_MAT_SCORE_MAX = 0.18
@@ -175,7 +183,11 @@ def _expand_crop_from_source(
 
 
 def _trim_to_card_aspect(crop: np.ndarray) -> np.ndarray:
-    """Trim excess strip toward 2.5:3.5 — portrait or landscape, matching orientation."""
+    """Trim excess strip toward 2.5:3.5 — portrait or landscape, matching orientation.
+
+    Not used on the upload path: slicing to the ratio cuts off names and borders.
+    Kept so callers and tests can still target the helper.
+    """
     h, w = crop.shape[:2]
     if h < 32 or w < 32:
         return crop
@@ -252,9 +264,9 @@ def _crop_via_saturation_projection(image_bgr: np.ndarray) -> np.ndarray | None:
     hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
     sat = hsv[:, :, 1].astype(np.float32) / 255.0
     val = hsv[:, :, 2].astype(np.float32)
-    # Down-weight near-black mat and bright low-sat watermark ink.
-    score = sat * np.clip((val - 30.0) / 200.0, 0.0, 1.0)
-    score *= np.clip(1.0 - ((val > 170) & (hsv[:, :, 1] < 55)).astype(np.float32), 0.25, 1.0)
+    # Color energy. White/silver stock is picked up by the card mask instead;
+    # boosting bright pixels here also swallows seller calligraphy above the card.
+    score = sat * np.clip((val - 25.0) / 190.0, 0.0, 1.0)
 
     def _span(energy: np.ndarray, thr_frac: float) -> tuple[int, int] | None:
         if energy.size == 0 or float(energy.max()) < 1e-6:
@@ -267,9 +279,10 @@ def _crop_via_saturation_projection(image_bgr: np.ndarray) -> np.ndarray | None:
             return None
         return int(on[0]), int(on[-1]) + 1
 
-    # Slightly tighter threshold → less watermark/mat bleed into the box.
-    row_span = _span(score.mean(axis=1), 0.40)
-    col_span = _span(score.mean(axis=0), 0.40)
+    # Lower threshold so white/silver borders stay inside the span.
+    # Mat and seller ink that come along are peeled after the box is chosen.
+    row_span = _span(score.mean(axis=1), 0.26)
+    col_span = _span(score.mean(axis=0), 0.26)
     if row_span is None or col_span is None:
         return None
     y0, y1 = row_span
@@ -277,19 +290,21 @@ def _crop_via_saturation_projection(image_bgr: np.ndarray) -> np.ndarray | None:
     bw, bh = x1 - x0, y1 - y0
     area_ratio = (bw * bh) / float(h * w)
     # Patch windows / jersey color blobs are colorful but tiny vs the real card.
-    # Also reject near-full-frame sat spans (Ramos/Ferran watermark+mat fused).
-    if area_ratio < _MIN_SAT_AREA_RATIO or area_ratio > 0.72:
+    # Near-full-frame spans are usually mat fused to the card; peel may still
+    # recover them, so only drop the ones that are essentially the whole photo.
+    if area_ratio < _MIN_SAT_AREA_RATIO or area_ratio > 0.92:
         return None
     if not _aspect_ok(bw, bh) and _aspect_score(bw, bh) > 0.35:
         # Still accept if close after trim
         if _aspect_score(bw, bh) > 0.55:
             return None
-    # Minimal pad — prefer tight card edges over mat/watermark bleed.
-    pad = 2
-    x0 = max(0, x0 - pad)
-    y0 = max(0, y0 - pad)
-    x1 = min(w, x1 + pad)
-    y1 = min(h, y1 + pad)
+    # Small source-pixel margin so a slightly shy span does not shave the edge.
+    pad_x = max(4, int(round(bw * 0.02)))
+    pad_y = max(4, int(round(bh * 0.02)))
+    x0 = max(0, x0 - pad_x)
+    y0 = max(0, y0 - pad_y)
+    x1 = min(w, x1 + pad_x)
+    y1 = min(h, y1 + pad_y)
     return image_bgr[y0:y1, x0:x1]
 
 
@@ -361,6 +376,294 @@ def _crop_via_edges(image_bgr: np.ndarray) -> np.ndarray | None:
     return _axis_aligned_crop(image_bgr, shape)
 
 
+def _source_background(image_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
+    """Median corner color, and whether that corner is colored cloth (not dark leather)."""
+    h, w = image_bgr.shape[:2]
+    m = max(8, int(min(h, w) * 0.05))
+    patches = (
+        image_bgr[:m, :m],
+        image_bgr[:m, -m:],
+        image_bgr[-m:, :m],
+        image_bgr[-m:, -m:],
+    )
+    best_std = None
+    bg = np.zeros(3, dtype=np.float32)
+    for patch in patches:
+        std = float(patch.astype(np.float32).std())
+        med = np.median(patch.reshape(-1, 3), axis=0).astype(np.float32)
+        if best_std is None or std < best_std:
+            best_std = std
+            bg = med
+    px = np.uint8([[np.clip(bg, 0, 255).astype(np.uint8)]])
+    hsv = cv2.cvtColor(px, cv2.COLOR_BGR2HSV)[0, 0]
+    colored = int(hsv[1]) > 35 and int(hsv[2]) > 50
+    return bg, colored
+
+
+def _inner_span(arr: np.ndarray) -> np.ndarray:
+    """Drop the ends of a strip so the other edge's mat does not poison this one."""
+    if arr.ndim == 1:
+        n = arr.shape[0]
+        a, b = int(n * 0.15), max(int(n * 0.85), int(n * 0.15) + 1)
+        return arr[a:b] if b - a >= 8 else arr
+    height, width = arr.shape[:2]
+    if width >= height:
+        a, b = int(width * 0.12), max(int(width * 0.88), int(width * 0.12) + 1)
+        return arr[:, a:b] if b - a >= 8 else arr
+    a, b = int(height * 0.15), max(int(height * 0.85), int(height * 0.15) + 1)
+    return arr[a:b, :] if b - a >= 8 else arr
+
+
+def _strip_is_exterior(vv: np.ndarray, ss: np.ndarray) -> bool:
+    """Dark cloth or white seller-ink with black gaps. Not a solid card edge."""
+    if vv.size == 0:
+        return False
+    vv = _inner_span(vv)
+    ss = _inner_span(ss)
+    if vv.size == 0:
+        return False
+    sat = float(((ss > 40) & (vv > 40)).mean())
+    if sat >= 0.18:
+        return False
+    p10 = float(np.percentile(vv, 10))
+    dark = float((vv < 70).mean())
+    white = float(((vv > 170) & (ss < 80)).mean())
+    # p10 stays low when black mat shows through graffiti strokes.
+    # A solid white/silver border has a high p10 and is kept.
+    return p10 < 78 and (dark > 0.08 or white > 0.12)
+
+
+def _strip_matches_colored_bg(
+    strip_bgr: np.ndarray, bg_bgr: np.ndarray | None, bg_colored: bool
+) -> bool:
+    if not bg_colored or bg_bgr is None or strip_bgr.size == 0:
+        return False
+    med = np.median(strip_bgr.reshape(-1, 3), axis=0).astype(np.float32)
+    dist = float(np.linalg.norm(med - bg_bgr))
+    gray = cv2.cvtColor(strip_bgr, cv2.COLOR_BGR2GRAY)
+    return dist < 28.0 and float(gray.std()) < 42.0
+
+
+def _peel_exterior_borders(
+    crop: np.ndarray,
+    *,
+    bg_bgr: np.ndarray | None = None,
+    bg_colored: bool = False,
+) -> np.ndarray:
+    """Drop mat / seller-ink strips outside the card, then keep a few pixels of margin."""
+    h, w = crop.shape[:2]
+    if h < 64 or w < 64:
+        return crop
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    s, v = hsv[:, :, 1], hsv[:, :, 2]
+
+    def rows_bad(a: int, b: int, x0: int, x1: int) -> bool:
+        a = max(0, min(h, a))
+        b = max(a + 1, min(h, b))
+        if x1 <= x0:
+            return False
+        if _strip_is_exterior(v[a:b, x0:x1], s[a:b, x0:x1]):
+            return True
+        return _strip_matches_colored_bg(crop[a:b, x0:x1], bg_bgr, bg_colored)
+
+    def cols_bad(a: int, b: int, y0: int, y1: int) -> bool:
+        a = max(0, min(w, a))
+        b = max(a + 1, min(w, b))
+        if y1 <= y0:
+            return False
+        if _strip_is_exterior(v[y0:y1, a:b], s[y0:y1, a:b]):
+            return True
+        return _strip_matches_colored_bg(crop[y0:y1, a:b], bg_bgr, bg_colored)
+
+    sample = max(1, h // 36)
+    flags = [rows_bad(i, min(h, i + 1), 0, w) for i in range(0, h, sample)]
+    # Flat crops (and the watermark-bypass unit stub) have no card/mat boundary.
+    if flags and (sum(flags) / len(flags)) > 0.72:
+        return crop
+
+    y0, y1, x0, x1 = 0, h, 0, w
+    step = max(2, min(h, w) // 160)
+    min_h = max(32, int(h * 0.55))
+    min_w = max(32, int(w * 0.55))
+    for _ in range(120):
+        if y1 - y0 <= min_h or not rows_bad(y0, y0 + step, x0, x1):
+            break
+        y0 += step
+    for _ in range(120):
+        if y1 - y0 <= min_h or not rows_bad(y1 - step, y1, x0, x1):
+            break
+        y1 -= step
+    for _ in range(120):
+        if x1 - x0 <= min_w or not cols_bad(x0, x0 + step, y0, y1):
+            break
+        x0 += step
+    for _ in range(120):
+        if x1 - x0 <= min_w or not cols_bad(x1 - step, x1, y0, y1):
+            break
+        x1 -= step
+    # 宁可多留一点边, but do not put colored cloth or white ink back.
+    slack = max(3, int(round(0.008 * min(max(1, y1 - y0), max(1, x1 - x0)))))
+
+    def _safe_restore_rows(a: int, b: int) -> bool:
+        return not rows_bad(a, b, x0, x1)
+
+    def _safe_restore_cols(a: int, b: int) -> bool:
+        return not cols_bad(a, b, y0, y1)
+
+    if y0 > 0 and _safe_restore_rows(max(0, y0 - slack), y0):
+        y0 = max(0, y0 - slack)
+    if y1 < h and _safe_restore_rows(y1, min(h, y1 + slack)):
+        y1 = min(h, y1 + slack)
+    if x0 > 0 and _safe_restore_cols(max(0, x0 - slack), x0):
+        x0 = max(0, x0 - slack)
+    if x1 < w and _safe_restore_cols(x1, min(w, x1 + slack)):
+        x1 = min(w, x1 + slack)
+    peeled = crop[y0:y1, x0:x1]
+    if min(peeled.shape[:2]) < 32:
+        return crop
+    return peeled
+
+
+def _border_exterior_fraction(crop: np.ndarray) -> float:
+    """How deep mat/seller-ink still runs in from the rim, as a fraction of the side.
+
+    A few pixels of dark margin are intentional. Only a thick run counts.
+    """
+    h, w = crop.shape[:2]
+    if h < 16 or w < 16:
+        return 1.0
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    s, v = hsv[:, :, 1], hsv[:, :, 2]
+
+    def run_rows(indexes: range) -> int:
+        n = 0
+        for i in indexes:
+            if not _strip_is_exterior(v[i : i + 1, :], s[i : i + 1, :]):
+                break
+            n += 1
+        return n
+
+    def run_cols(indexes: range) -> int:
+        n = 0
+        for i in indexes:
+            if not _strip_is_exterior(v[:, i : i + 1], s[:, i : i + 1]):
+                break
+            n += 1
+        return n
+
+    top = run_rows(range(0, h)) / float(h)
+    bottom = run_rows(range(h - 1, -1, -1)) / float(h)
+    left = run_cols(range(0, w)) / float(w)
+    right = run_cols(range(w - 1, -1, -1)) / float(w)
+    return float(max(top, bottom, left, right))
+
+
+def _bottom_is_ink_on_dark(crop: np.ndarray) -> bool:
+    """True when the lower band is white strokes on a dark mat, not a light card panel."""
+    h = crop.shape[0]
+    if h < 16:
+        return False
+    band = crop[int(h * 0.88) :]
+    hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
+    v, s = hsv[:, :, 2], hsv[:, :, 1]
+    return _strip_is_exterior(v, s)
+
+
+def _inpaint_edge_ink(crop: np.ndarray) -> np.ndarray:
+    """Inpaint leftover white seller-ink that still touches the crop rim."""
+    h, w = crop.shape[:2]
+    if min(h, w) < 48:
+        return crop
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    v, s = hsv[:, :, 2], hsv[:, :, 1]
+    local = cv2.medianBlur(v, 15)
+    ink = (v > 188) & (s < 55) & (local < 95)
+    band = max(3, int(min(h, w) * 0.04))
+    mask = np.zeros((h, w), dtype=np.uint8)
+
+    def paint(sl_y: slice, sl_x: slice) -> None:
+        side = ink[sl_y, sl_x]
+        # A solid white card border is mostly ink-colored; leave it alone.
+        if side.size == 0 or float(side.mean()) > 0.28:
+            return
+        mask[sl_y, sl_x] = side.astype(np.uint8) * 255
+
+    paint(slice(0, band), slice(None))
+    paint(slice(h - band, h), slice(None))
+    paint(slice(None), slice(0, band))
+    paint(slice(None), slice(w - band, w))
+    if int(mask.sum() // 255) < 12 or float(mask.mean()) > 20.0:
+        return crop
+    return cv2.inpaint(crop, mask, 2, cv2.INPAINT_TELEA)
+
+
+def _odd_k(n: int) -> int:
+    n = max(3, int(n))
+    return n if n % 2 else n + 1
+
+
+def _crop_via_card_mask(image_bgr: np.ndarray) -> list[np.ndarray]:
+    """Boxes around colorful print or solid bright card stock, minus colored cloth."""
+    h, w = image_bgr.shape[:2]
+    hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
+    s, v = hsv[:, :, 1], hsv[:, :, 2]
+    raw = ((s > 40) & (v > 42)) | ((v > 158) & (s < 88))
+    bg, colored = _source_background(image_bgr)
+    if colored:
+        lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        bg_px = np.uint8([[np.clip(bg, 0, 255).astype(np.uint8)]])
+        bg_lab = cv2.cvtColor(bg_px, cv2.COLOR_BGR2LAB).astype(np.float32)[0, 0]
+        dist = np.linalg.norm(lab - bg_lab, axis=2)
+        raw = raw & (dist > 20.0)
+    base = raw.astype(np.uint8) * 255
+    crops: list[np.ndarray] = []
+    center = np.array([w / 2.0, h / 2.0])
+    # Small close keeps graffiti from bridging back. A slightly larger close
+    # reconnects white card stock that a dark inner line split off.
+    kernel_pairs = (
+        (0.008, 0.55),
+        (0.012, 0.55),
+        (0.010, 1.35),
+    )
+    for frac, close_scale in kernel_pairs:
+        ok = _odd_k(round(min(h, w) * frac))
+        ck = _odd_k(int(ok * close_scale))
+        ck = min(ck, _odd_k(round(min(h, w) * 0.02)))
+        opened = cv2.morphologyEx(
+            base, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ok, ok))
+        )
+        closed = cv2.morphologyEx(
+            opened, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ck, ck))
+        )
+        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best: tuple[float, int, int, int, int] | None = None
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if area < 0.08 * h * w:
+                continue
+            x, y, bw, bh = cv2.boundingRect(contour)
+            if bw * bh > 0.90 * h * w or bw < 24 or bh < 24:
+                continue
+            moments = cv2.moments(contour)
+            if moments["m00"] == 0:
+                continue
+            cx = moments["m10"] / moments["m00"]
+            cy = moments["m01"] / moments["m00"]
+            dist = float(np.linalg.norm(np.array([cx, cy]) - center) / max(h, w))
+            score = area / float(h * w) - 0.35 * dist
+            if best is None or score > best[0]:
+                best = (score, x, y, bw, bh)
+        if best is None:
+            continue
+        _score, x, y, bw, bh = best
+        pad_x = max(4, int(round(bw * 0.02)))
+        pad_y = max(4, int(round(bh * 0.02)))
+        x0, y0 = max(0, x - pad_x), max(0, y - pad_y)
+        x1, y1 = min(w, x + bw + pad_x), min(h, y + bh + pad_y)
+        crops.append(image_bgr[y0:y1, x0:x1])
+    return crops
+
+
 def detect_and_crop_card(
     image_bgr: np.ndarray,
     *,
@@ -381,11 +684,14 @@ def detect_and_crop_card(
     edge_crop = _crop_via_edges(image_bgr)
     if edge_crop is not None:
         attempts.append(edge_crop)
+    attempts.extend(_crop_via_card_mask(image_bgr))
 
     if not attempts:
         raise CardCropError("no card-like contour in area band")
 
+    bg_bgr, bg_colored = _source_background(image_bgr)
     scored: list[tuple[float, np.ndarray]] = []
+    rejected_aspect = False
     source_is_portrait = src_h >= src_w * 0.95
     for raw in attempts:
         # Expand on the unrotated source first so force-pad recovers real pixels
@@ -396,7 +702,8 @@ def detect_and_crop_card(
         crop = _normalize_card_orientation(
             candidate, source_shape=(src_h, src_w)
         )
-        crop = _trim_to_card_aspect(crop)
+        crop = _peel_exterior_borders(crop, bg_bgr=bg_bgr, bg_colored=bg_colored)
+        crop = _inpaint_edge_ink(crop)
         if crop.size == 0 or min(crop.shape[:2]) < 32:
             continue
         ch, cw = crop.shape[:2]
@@ -405,30 +712,41 @@ def detect_and_crop_card(
         if area_ratio < _MIN_FINAL_AREA_RATIO:
             continue
         # Near-full-frame = watermark/mat still inside (Ramos 562×798 / Ferran 585×800).
-        if area_ratio > 0.72:
+        if area_ratio > 0.75:
             continue
         aspect_pen = _aspect_score(cw, ch)
-        wm = watermark_mat_score(crop)
-        # Autograph / nameplate cards (Gimenez) inflate mat_score; allow a bit more
-        # headroom when the box already looks like a clean portrait card.
-        wm_limit = _WATERMARK_MAT_SCORE_MAX
-        if _is_portrait(crop) and aspect_pen <= 0.08 and 0.25 <= area_ratio <= 0.65:
-            wm_limit = max(wm_limit, 0.30)
-        if wm > wm_limit and not allow_watermark_heavy:
+        # Do not slice a bad quad down to 2.5:3.5. Flag it for manual review.
+        if aspect_pen > _ASPECT_REJECT:
+            rejected_aspect = True
             continue
-        # Prefer clean mat + card aspect; punish loose boxes that ate the mat.
+        graffiti = _border_exterior_fraction(crop)
+        ink_on_dark = _bottom_is_ink_on_dark(crop)
+        wm = watermark_mat_score(crop)
+        wm_limit = _watermark_limit(crop, aspect_pen, area_ratio)
+        if graffiti > 0.45 and not allow_watermark_heavy:
+            continue
+        if ink_on_dark and wm > wm_limit and not allow_watermark_heavy:
+            continue
+        # Prefer a complete card over a tight interior. Graffiti on the rim loses.
         score = (
-            -aspect_pen
-            - 3.5 * max(0.0, wm - 0.04)
-            - 1.4 * max(0.0, area_ratio - 0.55)
-            + 0.15 * area_ratio
+            -2.4 * aspect_pen
+            - 3.2 * graffiti
+            - (2.4 if ink_on_dark else 0.4) * max(0.0, wm - 0.08)
+            + 0.9 * min(area_ratio, 0.55)
+            - 1.5 * max(0.0, area_ratio - 0.68)
         )
         # After EXIF, upright portrait boxes beat sideways landscape bands.
         if source_is_portrait and _is_portrait(crop):
-            score += 0.55
+            score += 0.50
         scored.append((score, crop))
 
     if not scored:
+        if rejected_aspect:
+            raise CardCropError(
+                "crop aspect is outside the trading-card range "
+                "(portrait or landscape ~2.5:3.5); refusing a bad detection "
+                "for manual review"
+            )
         raise CardCropError(
             "no credible card crop (candidates too small or watermark-heavy); "
             "refuse partial patch-window crops; use prepare-image/backfill --force "
@@ -442,24 +760,39 @@ def detect_and_crop_card(
         raise CardCropError(
             f"crop area too small ({best_ratio:.1%} of source); refusing partial card face"
         )
-    wm = watermark_mat_score(best)
     bh, bw = best.shape[:2]
     aspect_pen = _aspect_score(bw, bh)
-    wm_limit = _WATERMARK_MAT_SCORE_MAX
-    if _is_portrait(best) and aspect_pen <= 0.08 and 0.25 <= best_ratio <= 0.65:
-        wm_limit = max(wm_limit, 0.30)
-    if wm > wm_limit and not allow_watermark_heavy:
+    if aspect_pen > _ASPECT_REJECT:
         raise CardCropError(
-            f"crop still looks watermark-heavy (mat_score={wm:.3f}); "
-            "re-check source or crop manually (prepare-image/backfill --force "
-            "accepts after human review)"
+            f"crop aspect {bw / float(bh):.3f} is outside the trading-card range "
+            f"(penalty {aspect_pen:.3f}); refusing a bad detection for manual review"
         )
-    if wm > _WATERMARK_MAT_SCORE_MAX and allow_watermark_heavy:
+    wm = watermark_mat_score(best)
+    graffiti = _border_exterior_fraction(best)
+    ink_on_dark = _bottom_is_ink_on_dark(best)
+    wm_limit = _watermark_limit(best, aspect_pen, best_ratio)
+    if (graffiti > 0.45 or (ink_on_dark and wm > wm_limit)) and not allow_watermark_heavy:
+        raise CardCropError(
+            f"crop still looks watermark-heavy (mat_score={wm:.3f}, "
+            f"border={graffiti:.2f}); re-check source or crop manually "
+            "(prepare-image/backfill --force accepts after human review)"
+        )
+    if (wm > _WATERMARK_MAT_SCORE_MAX or graffiti > 0.45) and allow_watermark_heavy:
         log.warning(
-            "accepting watermark-heavy crop (mat_score=%.3f) because allow_watermark_heavy=True",
+            "accepting watermark-heavy crop (mat_score=%.3f, border=%.2f) "
+            "because allow_watermark_heavy=True",
             wm,
+            graffiti,
         )
     return _trim_dark_mat_borders(best)
+
+
+def _watermark_limit(crop: np.ndarray, aspect_pen: float, area_ratio: float) -> float:
+    """Autograph / nameplate cards inflate mat_score; allow headroom on a clean portrait."""
+    wm_limit = _WATERMARK_MAT_SCORE_MAX
+    if _is_portrait(crop) and aspect_pen <= 0.08 and 0.25 <= area_ratio <= 0.65:
+        wm_limit = max(wm_limit, 0.30)
+    return wm_limit
 
 
 def _trim_dark_mat_borders(crop: np.ndarray) -> np.ndarray:
