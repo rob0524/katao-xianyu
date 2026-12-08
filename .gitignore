@@ -12,7 +12,9 @@ venv/
 dist/
 *.egg-info/
 state/listing-state.json
+state/listing-drafts.json
 state/crops/
+state/*.lock
 *.log
 .DS_Store
 .idea/

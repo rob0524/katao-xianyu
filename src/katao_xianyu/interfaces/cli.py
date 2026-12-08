@@ -348,6 +348,38 @@ def cmd_backfill(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def cmd_scan_aging(args: argparse.Namespace, settings: Settings) -> int:
+    """Discount unsold listings every 48h and down-shelf them after 7 days."""
+    import time
+    from datetime import datetime
+
+    from katao_xianyu.application.scan_aging import ScanAging
+    from katao_xianyu.domain.aging import SHANGHAI, parse_shanghai
+
+    if args.now:
+        moment = parse_shanghai(args.now)
+        if moment is None:
+            raise SystemExit(f"invalid --now: {args.now}")
+    else:
+        moment = datetime.now(SHANGHAI)
+    state = JsonListingStateStore(settings.listing_state_path)
+    gateway = _require_goofish(settings)
+    dry_run = bool(args.dry_run)
+    scanner = ScanAging(
+        gateway,
+        state,
+        settings.aging,
+        sleep=None if dry_run else (lambda: time.sleep(0.2)),
+    )
+    result = scanner.execute(
+        now=moment,
+        dry_run=dry_run,
+        external_id=(args.id or "").strip() or None,
+    )
+    _print_json(result.to_dict())
+    return 0 if result.ok else 1
+
+
 def cmd_create_unpublished(args: argparse.Namespace, settings: Settings) -> int:
     """Create product using cropped public image URL only (never raw CardHobby)."""
     wins, state, _item_page = _compose(settings)
@@ -414,11 +446,16 @@ def cmd_create_unpublished(args: argparse.Namespace, settings: Settings) -> int:
             "listing_image_url": prepared.public_url,
             "crop_local_path": str(prepared.local_path),
             "wall_draft": wall_row,
-            "note": (
-                "create_product then product_publish (直接上架). "
-                "Use --no-publish to leave in 待发布. "
-                'For production listings pass --title-prefix "". '
-                "Goofish publish is async; App 可见性可能稍有延迟。"
+            "note": " ".join(
+                part
+                for part in (
+                    result.note,
+                    "create_product then product_publish (直接上架). "
+                    "Use --no-publish to leave in 待发布. "
+                    'For production listings pass --title-prefix "". '
+                    "Goofish publish is async; App 可见性可能稍有延迟。",
+                )
+                if part
             ),
         }
     )
@@ -557,6 +594,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Re-run card crop before upload",
     )
     create.set_defaults(func=cmd_create_unpublished)
+
+    aging = sub.add_parser(
+        "scan-aging",
+        help="Discount unsold listings every 48h; down-shelf after 7 days",
+    )
+    aging.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned reprices and down-shelves; do not call write APIs or save state",
+    )
+    aging.add_argument("--id", default="", help="Only this CardHobby item id")
+    aging.add_argument(
+        "--now",
+        default="",
+        help="Override current time (ISO8601, Asia/Shanghai if no offset)",
+    )
+    aging.set_defaults(func=cmd_scan_aging)
 
     return parser
 

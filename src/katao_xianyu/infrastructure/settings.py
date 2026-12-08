@@ -8,14 +8,16 @@ from dotenv import load_dotenv
 
 from katao_xianyu.application.build_draft import PricingConfig
 from katao_xianyu.application.publish_listing import ChannelPropertyValue, ShopPublishConfig
+from katao_xianyu.application.scan_aging import AgingPolicy
 from katao_xianyu.infrastructure.oss_image_host import OssImageHostConfig
 
-# 球星卡类目「成色=品相完好无瑕疵」（probe pv/list 实测）
+# 成色 ID 仅在环境变量显式填写时使用。上架图是卡淘裁图，不是实拍，
+# 不要默认成「品相完好无瑕疵」。
 _DEFAULT_CONDITION_PV = ChannelPropertyValue(
     property_id="3b9f06b2bccead76",
     property_name="成色",
     value_id="38fb2f464f74f87b14cfee7282107eb6",
-    value_name="品相完好无瑕疵",
+    value_name="",
 )
 
 
@@ -38,6 +40,7 @@ class Settings:
     crops_dir: Path
     image_oss: OssImageHostConfig
     image_oss_key_prefix: str
+    aging: AgingPolicy
 
     @property
     def goofish_ready(self) -> bool:
@@ -107,7 +110,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         or "katao-xianyu/crops/"
     )
 
-    condition_name = os.getenv("GOOFISH_CONDITION_VALUE_NAME", "品相完好无瑕疵").strip()
+    condition_name = os.getenv("GOOFISH_CONDITION_VALUE_NAME", "").strip()
     channel_pv: tuple[ChannelPropertyValue, ...] = ()
     if condition_name:
         # Allow override of IDs; default matches 球星卡「完好」
@@ -138,9 +141,15 @@ def load_settings(env_file: Path | None = None) -> Settings:
         channel_pv=channel_pv,
     )
     pricing = PricingConfig(
-        markup_ratio=_float_env("PRICE_MARKUP_RATIO", 1.35),
+        markup_ratio=_float_env("PRICE_MARKUP_RATIO", 1.5),
         markup_fen=_int_env("PRICE_MARKUP_FEN"),
         stuff_status=_int_env("GOOFISH_STUFF_STATUS"),
+    )
+    aging = AgingPolicy(
+        interval_hours=_float_env("REPRICE_INTERVAL_HOURS", 48),
+        discount=_float_env("REPRICE_DISCOUNT", 0.9),
+        down_shelf_hours=_float_env("AGING_DOWN_SHELF_DAYS", 7) * 24,
+        cost_floor_extra_fen=_int_env("COST_FLOOR_EXTRA_FEN", 0),
     )
     debug_raw = os.getenv("GOOFISH_DEBUG", "1").strip().lower()
     debug = debug_raw in {"1", "true", "yes", "on"}
@@ -158,4 +167,5 @@ def load_settings(env_file: Path | None = None) -> Settings:
         crops_dir=crops_dir,
         image_oss=image_oss,
         image_oss_key_prefix=image_oss_key_prefix,
+        aging=aging,
     )

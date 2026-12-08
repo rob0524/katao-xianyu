@@ -88,3 +88,35 @@ class GoofishGateway:
     def edit_product(self, product_data: dict[str, Any]) -> Any:
         raw = self._client.good.product_edit(product_data=product_data)
         return normalize_goofish_response(raw)
+
+    def edit_product_price(
+        self,
+        product_id: str | int,
+        *,
+        price: int,
+        stock: int | None = None,
+    ) -> Any:
+        payload: dict[str, Any] = {
+            "product_id": int(product_id),
+            "price": int(price),
+        }
+        if stock is not None:
+            payload["stock"] = int(stock)
+        raw = self._client.good.product_edit_stock(**payload)
+        return normalize_goofish_response(raw)
+
+    def down_shelf_product(self, product_id: str | int) -> Any:
+        raw = self._client.good.product_down_shelf(product_id=int(product_id))
+        return normalize_goofish_response(raw)
+
+    def get_product_detail(self, product_id: str | int) -> Any:
+        raw = self._client.good.get_product_detail(product_id=int(product_id))
+        return normalize_goofish_response(raw)
+
+    def get_product_list(self, **kwargs: Any) -> Any:
+        raw = self._client.good.get_product_list(**kwargs)
+        return normalize_goofish_response(raw)
+
+    def get_order_list(self, **kwargs: Any) -> Any:
+        raw = self._client.order.get_order_list(**kwargs)
+        return normalize_goofish_response(raw)

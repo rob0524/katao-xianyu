@@ -10,7 +10,7 @@ from katao_xianyu.domain.title import build_content, build_title
 
 @dataclass(frozen=True)
 class PricingConfig:
-    markup_ratio: float = 1.35
+    markup_ratio: float = 1.5
     markup_fen: int = 0
     stuff_status: int = 0
 

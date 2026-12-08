@@ -21,3 +21,21 @@ def test_json_listing_state_roundtrip(tmp_path: Path):
     assert got is not None
     assert got.goofish_product_id == "g1"
     assert store.list_records()[0].external_id == "1"
+    assert store.has_product("1")
+    assert not store.has_product("missing")
+
+
+def test_old_state_file_defaults_new_aging_fields(tmp_path: Path):
+    path = tmp_path / "listing-state.json"
+    path.write_text(
+        '{"records": {"9": {"status": "listed", "goofish_product_id": "p", "price_fen": 15000}}}',
+        encoding="utf-8",
+    )
+    got = JsonListingStateStore(path).get("9")
+    assert got is not None
+    assert got.status == PublishStatus.LISTED
+    assert got.price_tier == 0
+    assert got.repricing_frozen is False
+    assert got.listed_at == ""
+    assert got.current_price_fen == 0
+    assert got.cost_fen == 0

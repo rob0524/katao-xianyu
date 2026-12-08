@@ -11,6 +11,8 @@ class PublishStatus(str, Enum):
     LISTED = "listed"
     PUBLISH_FAILED = "publish_failed"
     SKIPPED = "skipped"
+    SOLD = "sold"
+    DOWN_SHELVED = "down_shelved"
 
 
 @dataclass(frozen=True)
@@ -152,3 +154,14 @@ class PublishRecord:
     price_fen: int = 0
     error: str = ""
     updated_at: str = ""
+    listed_at: str = ""
+    hammer_fen: int = 0
+    initial_price_fen: int = 0
+    current_price_fen: int = 0
+    cost_fen: int = 0
+    price_tier: int = 0
+    last_repriced_at: str = ""
+    repricing_frozen: bool = False
+    frozen_reason: str = ""
+    last_order_check_at: str = ""
+    down_shelved_at: str = ""
