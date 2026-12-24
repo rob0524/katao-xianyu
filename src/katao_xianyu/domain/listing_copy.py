@@ -203,8 +203,14 @@ def _shorten_series(series: str) -> str:
     return " ".join(words[:-1])
 
 
-def render_title(identity: CardIdentity, *, fallback: str = "球星卡") -> str:
-    """08d59c9 field order, compressed to Goofish ≤60 (drop low-priority slots first)."""
+def render_title(
+    identity: CardIdentity,
+    *,
+    fallback: str = "球星卡",
+    max_len: int = _TITLE_MAX,
+) -> str:
+    """08d59c9 field order, compressed to Goofish ≤max_len (drop low-priority slots first)."""
+    budget = max(1, min(int(max_len), _TITLE_MAX))
     year = identity.year_raw or identity.year or ""
     brand = identity.brand or ""
     series_main, series_nick = _series_title_parts(identity)
@@ -245,36 +251,36 @@ def render_title(identity: CardIdentity, *, fallback: str = "球星卡") -> str:
     title = compose()
 
     # Drop order (low → high). Never drop all CN player names while any remain.
-    while goofish_len(title) > _TITLE_MAX and include_suffix:
+    while goofish_len(title) > budget and include_suffix:
         include_suffix = False
         title = compose()
 
-    while goofish_len(title) > _TITLE_MAX and nicknames:
+    while goofish_len(title) > budget and nicknames:
         nicknames.pop()
         title = compose()
 
-    while goofish_len(title) > _TITLE_MAX and nationalities:
+    while goofish_len(title) > budget and nationalities:
         nationalities.pop()
         title = compose()
 
-    while goofish_len(title) > _TITLE_MAX and include_series_nick:
+    while goofish_len(title) > budget and include_series_nick:
         include_series_nick = False
         title = compose()
 
-    while goofish_len(title) > _TITLE_MAX and teams:
+    while goofish_len(title) > budget and teams:
         teams.pop()
         title = compose()
 
-    while goofish_len(title) > _TITLE_MAX and parallel:
+    while goofish_len(title) > budget and parallel:
         parallel = ""
         title = compose()
 
-    while goofish_len(title) > _TITLE_MAX and len(features) > 1:
+    while goofish_len(title) > budget and len(features) > 1:
         features.pop()  # keep primary 签字/球衣
         title = compose()
 
     while (
-        goofish_len(title) > _TITLE_MAX
+        goofish_len(title) > budget
         and series_main
         and series_main != _shorten_series(series_main)
     ):
@@ -282,24 +288,24 @@ def render_title(identity: CardIdentity, *, fallback: str = "球星卡") -> str:
         title = compose()
 
     # Drop EN only after optional sell-side tokens — keep CN+EN when budget allows.
-    while goofish_len(title) > _TITLE_MAX and include_en and cn_parts:
+    while goofish_len(title) > budget and include_en and cn_parts:
         include_en = False
         title = compose()
 
-    while goofish_len(title) > _TITLE_MAX and include_en:
+    while goofish_len(title) > budget and include_en:
         include_en = False
         title = compose()
 
-    while goofish_len(title) > _TITLE_MAX and features:
+    while goofish_len(title) > budget and features:
         features.pop()
         title = compose()
 
     title = _norm_spaces(title)
-    if goofish_len(title) > _TITLE_MAX:
+    if goofish_len(title) > budget:
         # Prefer clipping from the left of optional middle — hard clip whole string.
-        title = goofish_clip(title, _TITLE_MAX)
+        title = goofish_clip(title, budget)
         title = _norm_spaces(title)
-    return title or goofish_clip(fallback, _TITLE_MAX)
+    return title or goofish_clip(fallback, budget)
 
 
 def render_content(card: WonCard) -> str:

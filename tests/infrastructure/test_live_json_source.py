@@ -51,3 +51,36 @@ def test_live_json_enriches_nested_list_json(tmp_path: Path):
     assert wins[0].image_url.endswith("x.jpg")
     assert wins[0].identity.brand == "Topps"
     assert wins[0].identity.player_query == "Demo Player"
+
+
+def test_get_win_only_fetches_target_item_image(tmp_path: Path):
+    results = tmp_path / "results" / "2026-11-01-DEMO-LIVE"
+    results.mkdir(parents=True)
+    (results / "live-summary.json").write_text(
+        json.dumps(
+            {
+                "wins": [
+                    {"id": "42", "title": "2025 Topps Chrome 罗德里", "final_price": "100"},
+                    {"id": "99", "title": "2025 Topps Chrome 恩佐", "final_price": "200"},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    fetched: list[str] = []
+
+    class _FakeItemPage:
+        def fetch_main_image_url(self, item_id: str) -> str:
+            fetched.append(item_id)
+            return f"https://images.cardhobby.com/{item_id}.jpg"
+
+    source = LiveJsonWinSource(
+        tmp_path / "results",
+        tmp_path / "runs",
+        item_page=_FakeItemPage(),  # type: ignore[arg-type]
+    )
+    card = source.get_win("42")
+    assert card is not None
+    assert card.external_id == "42"
+    assert fetched == ["42"]

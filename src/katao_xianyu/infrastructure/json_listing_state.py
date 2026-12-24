@@ -1,47 +1,24 @@
 from __future__ import annotations
 
-import fcntl
 import json
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 from katao_xianyu.domain.models import PublishRecord, PublishStatus
+from katao_xianyu.infrastructure._file_lock import ReentrantFileLock, atomic_write_json
 
 
 class JsonListingStateStore:
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._lock_fd = None
-        self._lock_count = 0
+        self._lock = ReentrantFileLock(path)
 
     @contextmanager
     def exclusive(self) -> Iterator[None]:
         """Process-wide lock so scan-aging and publish cannot rewrite the file together."""
-        self._acquire()
-        try:
+        with self._lock.acquire():
             yield
-        finally:
-            self._release()
-
-    def _acquire(self) -> None:
-        if self._lock_count == 0:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            lock_path = self._path.with_name(self._path.name + ".lock")
-            handle = lock_path.open("a+", encoding="utf-8")
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            self._lock_fd = handle
-        self._lock_count += 1
-
-    def _release(self) -> None:
-        self._lock_count -= 1
-        if self._lock_count <= 0:
-            self._lock_count = 0
-            handle = self._lock_fd
-            self._lock_fd = None
-            if handle is not None:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                handle.close()
 
     def _read_all(self) -> dict[str, dict]:
         if not self._path.is_file():
@@ -56,12 +33,7 @@ class JsonListingStateStore:
         return {}
 
     def _write_all(self, records: dict[str, dict]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"records": records}
-        tmp = self._path.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        tmp.replace(self._path)
+        atomic_write_json(self._path, {"records": records})
 
     @staticmethod
     def _from_dict(external_id: str, data: dict) -> PublishRecord:

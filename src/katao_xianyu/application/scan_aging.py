@@ -138,11 +138,13 @@ class ScanAging:
         policy: AgingPolicy | None = None,
         *,
         sleep: Callable[[], None] | None = None,
+        wall_drafts: Any | None = None,
     ) -> None:
         self._goofish = goofish
         self._state = state
         self._policy = policy or AgingPolicy()
         self._sleep = sleep
+        self._wall_drafts = wall_drafts
 
     def execute(
         self,
@@ -220,6 +222,11 @@ class ScanAging:
             collected.extend(rows)
             if len(rows) < _PAGE_SIZE:
                 break
+        else:
+            raise RuntimeError(
+                f"order list reached page cap ({_MAX_PAGES * _PAGE_SIZE} rows); "
+                "refusing to treat potentially truncated orders as complete"
+            )
         return [normalize_order(row) for row in collected]
 
     def _walk(
@@ -238,11 +245,33 @@ class ScanAging:
         if self._sleep is not None:
             self._sleep()
 
+    def _sync_wall_draft(self, record: PublishRecord) -> None:
+        if self._wall_drafts is None:
+            return
+        patch = getattr(self._wall_drafts, "patch_item", None)
+        if not callable(patch):
+            return
+        price_fen = record.current_price_fen or record.price_fen
+        updates: dict[str, Any] = {
+            "status": record.status.value,
+            "goofish_product_id": record.goofish_product_id or None,
+        }
+        if price_fen > 0:
+            updates["xianyu_price_yuan"] = price_fen / 100
+        if record.listed_at:
+            updates["listed_at"] = record.listed_at
+        if record.down_shelved_at:
+            updates["down_shelved_at"] = record.down_shelved_at
+        if record.price_tier > 0:
+            updates["price_tier"] = record.price_tier
+        patch(record.external_id, updates)
+
     def _save(self, record: PublishRecord, now_text: str, *, dry_run: bool) -> None:
         if dry_run:
             return
         record.updated_at = now_text
         self._state.upsert(record)
+        self._sync_wall_draft(record)
 
     def _one(
         self,
@@ -260,15 +289,22 @@ class ScanAging:
             return
 
         detail = self._detail(record)
-        if detail is not None:
-            self._apply_detail(record, detail)
-            sale = _first_int(detail, ("sale_status", "saleStatus"))
-            if sale in {_SALE_PENDING, _SALE_OFF}:
-                result.skipped.append(
-                    {"external_id": record.external_id, "reason": "not_on_shelf"}
-                )
-                self._save(record, now_text, dry_run=dry_run)
-                return
+        if detail is None:
+            record.error = "product detail fetch failed; skipped aging action"
+            result.skipped.append(
+                {"external_id": record.external_id, "reason": "detail_fetch_failed"}
+            )
+            self._save(record, now_text, dry_run=dry_run)
+            return
+
+        self._apply_detail(record, detail)
+        sale = _first_int(detail, ("sale_status", "saleStatus"))
+        if sale in {_SALE_PENDING, _SALE_OFF}:
+            result.skipped.append(
+                {"external_id": record.external_id, "reason": "not_on_shelf"}
+            )
+            self._save(record, now_text, dry_run=dry_run)
+            return
 
         if not (record.listed_at or "").strip():
             result.skipped.append(

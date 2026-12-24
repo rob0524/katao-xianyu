@@ -321,7 +321,28 @@ class PublishListing:
         self._state.upsert(record)
         return PublishResult(ok=False, record=record, raw_response=None)
 
-    def _stamp_listing(self, record: PublishRecord, draft: ListingDraft, now: str) -> None:
+    def _stamp_listing(
+        self,
+        record: PublishRecord,
+        draft: ListingDraft,
+        now: str,
+        *,
+        reset_aging: bool = False,
+    ) -> None:
+        if reset_aging:
+            record.listed_at = now
+            record.hammer_fen = record.hammer_fen or draft.cost_fen
+            record.initial_price_fen = draft.price_fen
+            record.current_price_fen = draft.price_fen
+            record.price_fen = draft.price_fen
+            record.price_tier = 0
+            record.last_repriced_at = ""
+            record.repricing_frozen = False
+            record.frozen_reason = ""
+            record.down_shelved_at = ""
+            if record.cost_fen <= 0:
+                record.cost_fen = record.hammer_fen or draft.cost_fen
+            return
         record.listed_at = record.listed_at or now
         record.hammer_fen = record.hammer_fen or draft.cost_fen
         record.initial_price_fen = record.initial_price_fen or draft.price_fen
@@ -341,10 +362,19 @@ class PublishListing:
         create_raw: Any,
     ) -> PublishResult:
         note = "已存在商品 ID，改为复用" if reused else ""
+        if existing.status == PublishStatus.SOLD:
+            return PublishResult(
+                ok=False,
+                record=existing,
+                raw_response=None,
+                reused=True,
+                note="商品已标记售出，禁止重复上架",
+            )
         if existing.status == PublishStatus.LISTED:
             return PublishResult(
                 ok=True, record=existing, raw_response=None, reused=True, note=note
             )
+        relisting_down_shelved = existing.status == PublishStatus.DOWN_SHELVED
         if not publish_now:
             record = PublishRecord(
                 external_id=draft.external_id,
@@ -356,22 +386,39 @@ class PublishListing:
                 price_fen=draft.price_fen or existing.price_fen,
                 error="",
                 updated_at=_now_iso(),
-                listed_at=existing.listed_at,
+                listed_at="" if relisting_down_shelved else existing.listed_at,
                 hammer_fen=existing.hammer_fen or draft.cost_fen,
-                initial_price_fen=existing.initial_price_fen or draft.price_fen,
-                current_price_fen=existing.current_price_fen or draft.price_fen,
+                initial_price_fen=draft.price_fen if relisting_down_shelved else (existing.initial_price_fen or draft.price_fen),
+                current_price_fen=draft.price_fen if relisting_down_shelved else (existing.current_price_fen or draft.price_fen),
                 cost_fen=existing.cost_fen or draft.cost_fen,
-                price_tier=existing.price_tier,
-                last_repriced_at=existing.last_repriced_at,
-                repricing_frozen=existing.repricing_frozen,
-                frozen_reason=existing.frozen_reason,
+                price_tier=0 if relisting_down_shelved else existing.price_tier,
+                last_repriced_at="" if relisting_down_shelved else existing.last_repriced_at,
+                repricing_frozen=False if relisting_down_shelved else existing.repricing_frozen,
+                frozen_reason="" if relisting_down_shelved else existing.frozen_reason,
                 last_order_check_at=existing.last_order_check_at,
-                down_shelved_at=existing.down_shelved_at,
+                down_shelved_at="" if relisting_down_shelved else existing.down_shelved_at,
             )
             self._state.upsert(record)
             return PublishResult(
                 ok=True, record=record, raw_response=create_raw, reused=reused, note=note
             )
+
+        if relisting_down_shelved:
+            prev_price = existing.current_price_fen or existing.price_fen
+            edit_price = getattr(self._goofish, "edit_product_price", None)
+            if callable(edit_price) and draft.price_fen > 0 and draft.price_fen != prev_price:
+                try:
+                    edit_raw = edit_price(product_id, price=draft.price_fen)
+                    edit_ok, edit_msg = _response_ok(edit_raw)
+                except Exception as exc:  # noqa: BLE001
+                    edit_ok, edit_msg = False, str(exc)
+                if not edit_ok:
+                    record = self._failed_publish(
+                        draft, existing, product_id, f"relist price update failed: {edit_msg}"
+                    )
+                    return PublishResult(
+                        ok=False, record=record, raw_response=None, reused=reused, note=note
+                    )
 
         try:
             pub_raw = self._goofish.publish_product(
@@ -421,7 +468,7 @@ class PublishListing:
             down_shelved_at=existing.down_shelved_at,
             listed_at=existing.listed_at,
         )
-        self._stamp_listing(record, draft, now)
+        self._stamp_listing(record, draft, now, reset_aging=relisting_down_shelved)
         self._state.upsert(record)
         raw_out = {"publish": pub_raw}
         if create_raw is not None:

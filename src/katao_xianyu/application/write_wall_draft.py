@@ -35,10 +35,15 @@ def wall_status(
     goofish_product_id: str | None,
     listed_at: str | None,
     error: str | None = None,
+    publish_status: str | None = None,
 ) -> str:
     if error:
         return "failed"
-    if goofish_product_id or listed_at:
+    if publish_status in {"sold", "down_shelved", "confirmed"}:
+        return publish_status
+    if publish_status == "listed" or listed_at:
+        return "listed"
+    if goofish_product_id and publish_status is None:
         return "listed"
     if missing:
         return "draft"
@@ -59,6 +64,7 @@ class WallDraftWriter:
         goofish_product_id: str | None = None,
         listed_at: str | None = None,
         error: str | None = None,
+        publish_status: str | None = None,
         existing: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         existing = existing or {}
@@ -73,11 +79,19 @@ class WallDraftWriter:
         # Image present clears image gap even if identity incomplete
         if image or crop:
             missing = [m for m in missing if m != "image"]
+        effective_pub_status = publish_status
+        if effective_pub_status is None and existing.get("status") in {
+            "sold",
+            "down_shelved",
+            "confirmed",
+        }:
+            effective_pub_status = str(existing["status"])
         status = wall_status(
             missing=missing,
             goofish_product_id=product_id,
             listed_at=str(listed) if listed else None,
             error=error,
+            publish_status=effective_pub_status,
         )
         row: dict[str, Any] = {
             "item_id": card.external_id,

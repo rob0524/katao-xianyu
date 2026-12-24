@@ -9,6 +9,9 @@ middle of the print is not inpainted — that eats real ink.
 from __future__ import annotations
 
 import logging
+import math
+import os
+import tempfile
 from pathlib import Path
 
 import cv2
@@ -86,11 +89,17 @@ def _aspect_ok(width: float, height: float) -> bool:
 
 
 def _aspect_score(width: float, height: float) -> float:
-    """0 = perfect card ratio; lower is better."""
+    """0 = perfect 2.5:3.5 card ratio (symmetric for portrait and landscape)."""
     if height <= 1 or width <= 1:
         return 9.0
     aspect = width / float(height)
-    return min(abs(aspect - _CARD_ASPECT), abs(aspect - (1.0 / _CARD_ASPECT)))
+    return (
+        min(
+            abs(math.log(aspect / _CARD_ASPECT)),
+            abs(math.log(aspect * _CARD_ASPECT)),
+        )
+        * _CARD_ASPECT
+    )
 
 
 def _is_portrait(img: np.ndarray) -> bool:
@@ -157,6 +166,32 @@ def _match_cached_orientation(new_crop: np.ndarray, cached: np.ndarray) -> np.nd
     return min(candidates, key=watermark_mat_score)
 
 
+def _locate_view_in_source(
+    crop: np.ndarray, source: np.ndarray
+) -> tuple[int, int, int, int] | None:
+    """Recover exact (x, y, w, h) in O(1) when `crop` is a NumPy view of `source`."""
+    if not np.shares_memory(crop, source):
+        return None
+    if crop.strides != source.strides or crop.dtype != source.dtype:
+        return None
+    offset = (
+        int(crop.__array_interface__["data"][0])
+        - int(source.__array_interface__["data"][0])
+    )
+    row_stride, col_stride = int(source.strides[0]), int(source.strides[1])
+    if offset < 0 or row_stride <= 0 or col_stride <= 0:
+        return None
+    y, rem = divmod(offset, row_stride)
+    if rem % col_stride != 0:
+        return None
+    x = rem // col_stride
+    ch, cw = crop.shape[:2]
+    sh, sw = source.shape[:2]
+    if x < 0 or y < 0 or x + cw > sw or y + ch > sh:
+        return None
+    return x, y, cw, ch
+
+
 def _expand_crop_from_source(
     crop: np.ndarray, source: np.ndarray, *, pad_frac: float = 0.04
 ) -> np.ndarray:
@@ -165,14 +200,18 @@ def _expand_crop_from_source(
     sh, sw = source.shape[:2]
     if ch + 4 >= sh or cw + 4 >= sw or ch < 16 or cw < 16:
         return crop
-    try:
-        result = cv2.matchTemplate(source, crop, cv2.TM_CCOEFF_NORMED)
-    except cv2.error:
-        return crop
-    _min_val, max_val, _min_loc, max_loc = cv2.minMaxLoc(result)
-    if max_val < 0.55:
-        return crop
-    x, y = max_loc
+    box = _locate_view_in_source(crop, source)
+    if box is not None:
+        x, y, cw, ch = box
+    else:
+        try:
+            result = cv2.matchTemplate(source, crop, cv2.TM_CCOEFF_NORMED)
+        except cv2.error:
+            return crop
+        _min_val, max_val, _min_loc, max_loc = cv2.minMaxLoc(result)
+        if max_val < 0.55:
+            return crop
+        x, y = max_loc
     pad_x = max(4, int(round(cw * pad_frac)))
     pad_y = max(4, int(round(ch * pad_frac)))
     x0 = max(0, x - pad_x)
@@ -255,7 +294,9 @@ def _bottom_white_dark(
     dark = hsv[:, :, 2] < 50
     w = float(white.mean())
     d = float(dark.mean())
-    return w, d, w * (0.5 + d)
+    # True co-occurrence of white ink + dark mat: pure white/silver card panels
+    # (d ≈ 0) stay well below threshold, while seller logos on dark mat score high.
+    return w, d, w * (0.2 + 1.4 * d)
 
 
 def _crop_via_saturation_projection(image_bgr: np.ndarray) -> np.ndarray | None:
@@ -422,7 +463,9 @@ def _strip_is_exterior(vv: np.ndarray, ss: np.ndarray) -> bool:
     ss = _inner_span(ss)
     if vv.size == 0:
         return False
-    sat = float(((ss > 40) & (vv > 40)).mean())
+    # Require V > 65 for colorfulness so dark blue-gray leather mats (V ≈ 40..60,
+    # inflated HSV S) are not mistaken for colorful card print.
+    sat = float(((ss > 40) & (vv > 65)).mean())
     if sat >= 0.18:
         return False
     p10 = float(np.percentile(vv, 10))
@@ -570,7 +613,7 @@ def _bottom_is_ink_on_dark(crop: np.ndarray) -> bool:
 
 
 def _inpaint_edge_ink(crop: np.ndarray) -> np.ndarray:
-    """Inpaint leftover white seller-ink that still touches the crop rim."""
+    """Inpaint leftover white seller-ink that still touches a dark exterior rim."""
     h, w = crop.shape[:2]
     if min(h, w) < 48:
         return crop
@@ -578,13 +621,17 @@ def _inpaint_edge_ink(crop: np.ndarray) -> np.ndarray:
     v, s = hsv[:, :, 2], hsv[:, :, 1]
     local = cv2.medianBlur(v, 15)
     ink = (v > 188) & (s < 55) & (local < 95)
-    band = max(3, int(min(h, w) * 0.04))
+    band = min(12, max(3, int(min(h, w) * 0.025)))
     mask = np.zeros((h, w), dtype=np.uint8)
 
     def paint(sl_y: slice, sl_x: slice) -> None:
+        v_side = v[sl_y, sl_x]
         side = ink[sl_y, sl_x]
-        # A solid white card border is mostly ink-colored; leave it alone.
-        if side.size == 0 or float(side.mean()) > 0.28:
+        if side.size == 0 or float(side.mean()) > 0.25:
+            return
+        # Only touch rims that actually sit on dark exterior mat — never smear
+        # white serial digits or corner logos printed inside a card border.
+        if float((v_side < 75).mean()) < 0.45 or float(np.median(v_side)) >= 85.0:
             return
         mask[sl_y, sl_x] = side.astype(np.uint8) * 255
 
@@ -690,7 +737,7 @@ def detect_and_crop_card(
         raise CardCropError("no card-like contour in area band")
 
     bg_bgr, bg_colored = _source_background(image_bgr)
-    scored: list[tuple[float, np.ndarray]] = []
+    scored: list[tuple[float, np.ndarray, float, float]] = []
     rejected_aspect = False
     source_is_portrait = src_h >= src_w * 0.95
     for raw in attempts:
@@ -704,6 +751,7 @@ def detect_and_crop_card(
         )
         crop = _peel_exterior_borders(crop, bg_bgr=bg_bgr, bg_colored=bg_colored)
         crop = _inpaint_edge_ink(crop)
+        crop = _trim_dark_mat_borders(crop)
         if crop.size == 0 or min(crop.shape[:2]) < 32:
             continue
         ch, cw = crop.shape[:2]
@@ -727,18 +775,30 @@ def detect_and_crop_card(
             continue
         if ink_on_dark and wm > wm_limit and not allow_watermark_heavy:
             continue
-        # Prefer a complete card over a tight interior. Graffiti on the rim loses.
+        # Penalize crops whose top/bottom outer bands still swallow empty tabletop/mat
+        # (e.g. a horizontal card fused with a price sticker on leather below it).
+        band_h = max(1, int(ch * 0.20))
+        outer_bands = np.concatenate(
+            [crop[:band_h, :, :], crop[ch - band_h :, :, :]], axis=0
+        )
+        outer_bg_dist = np.linalg.norm(
+            outer_bands.astype(np.float32) - bg_bgr, axis=2
+        )
+        outer_bg_frac = float((outer_bg_dist < 28.0).mean())
+        # Prefer a complete card over a tight interior. Graffiti / mat bleed loses.
         score = (
             -2.4 * aspect_pen
             - 3.2 * graffiti
+            - 2.2 * max(0.0, outer_bg_frac - 0.08)
             - (2.4 if ink_on_dark else 0.4) * max(0.0, wm - 0.08)
             + 0.9 * min(area_ratio, 0.55)
             - 1.5 * max(0.0, area_ratio - 0.68)
         )
-        # After EXIF, upright portrait boxes beat sideways landscape bands.
+        # After EXIF, gently prefer upright portrait boxes on portrait photos without
+        # letting a giant mat-swallowing portrait blob override a crisp horizontal card.
         if source_is_portrait and _is_portrait(crop):
-            score += 0.50
-        scored.append((score, crop))
+            score += 0.18
+        scored.append((score, crop, wm, graffiti))
 
     if not scored:
         if rejected_aspect:
@@ -754,29 +814,7 @@ def detect_and_crop_card(
         )
 
     scored.sort(key=lambda t: t[0], reverse=True)
-    best = scored[0][1]
-    best_ratio = (best.shape[0] * best.shape[1]) / src_area
-    if best_ratio < _MIN_FINAL_AREA_RATIO:
-        raise CardCropError(
-            f"crop area too small ({best_ratio:.1%} of source); refusing partial card face"
-        )
-    bh, bw = best.shape[:2]
-    aspect_pen = _aspect_score(bw, bh)
-    if aspect_pen > _ASPECT_REJECT:
-        raise CardCropError(
-            f"crop aspect {bw / float(bh):.3f} is outside the trading-card range "
-            f"(penalty {aspect_pen:.3f}); refusing a bad detection for manual review"
-        )
-    wm = watermark_mat_score(best)
-    graffiti = _border_exterior_fraction(best)
-    ink_on_dark = _bottom_is_ink_on_dark(best)
-    wm_limit = _watermark_limit(best, aspect_pen, best_ratio)
-    if (graffiti > 0.45 or (ink_on_dark and wm > wm_limit)) and not allow_watermark_heavy:
-        raise CardCropError(
-            f"crop still looks watermark-heavy (mat_score={wm:.3f}, "
-            f"border={graffiti:.2f}); re-check source or crop manually "
-            "(prepare-image/backfill --force accepts after human review)"
-        )
+    _best_score, best, wm, graffiti = scored[0]
     if (wm > _WATERMARK_MAT_SCORE_MAX or graffiti > 0.45) and allow_watermark_heavy:
         log.warning(
             "accepting watermark-heavy crop (mat_score=%.3f, border=%.2f) "
@@ -784,7 +822,7 @@ def detect_and_crop_card(
             wm,
             graffiti,
         )
-    return _trim_dark_mat_borders(best)
+    return best
 
 
 def _watermark_limit(crop: np.ndarray, aspect_pen: float, area_ratio: float) -> float:
@@ -860,6 +898,32 @@ def download_image(url: str, *, timeout: float = 60.0) -> np.ndarray:
     return load_image_bytes(resp.content)
 
 
+def _write_jpeg_atomic(path: Path, image_bgr: np.ndarray, *, quality: int = 92) -> None:
+    """Encode JPEG in memory and write atomically (safe with Unicode paths on Windows)."""
+    ok, encoded = cv2.imencode(".jpg", image_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    if not ok:
+        raise CardCropError(f"failed to encode JPEG for {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.stem}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(encoded.tobytes())
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 class OpenCvCardCropper:
     """Download + OpenCV card-face crop with local JPEG cache under crops_dir."""
 
@@ -882,7 +946,10 @@ class OpenCvCardCropper:
 
         cached = None
         if out.is_file() and out.stat().st_size > 0:
-            cached = cv2.imread(str(out))
+            try:
+                cached = load_image_file(out)
+            except CardCropError:
+                cached = None
 
         image = download_image(source_url)
         cropped = detect_and_crop_card(
@@ -893,8 +960,8 @@ class OpenCvCardCropper:
         )
         if cached is not None and cached.size > 0:
             cropped = _match_cached_orientation(cropped, cached)
-        ok = cv2.imwrite(str(out), cropped, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-        if not ok or not out.is_file():
+        _write_jpeg_atomic(out, cropped, quality=92)
+        if not out.is_file():
             raise CardCropError(f"failed to write crop file: {out}")
         log.info("cropped card %s → %s", external_id, out)
         return out

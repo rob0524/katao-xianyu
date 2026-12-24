@@ -285,3 +285,84 @@ def test_settings_defaults(monkeypatch, tmp_path: Path):
     assert loaded.aging.cost_floor_extra_fen == 0
     assert loaded.shop.channel_pv == ()
     json.dumps(loaded.aging.__dict__)
+
+
+def test_order_list_page_cap_aborts(tmp_path: Path):
+    store = JsonListingStateStore(tmp_path / "state.json")
+    store.upsert(_listed())
+
+    class _FullPages(_Orders):
+        def get_order_list(self, **kwargs):
+            return {
+                "code": 0,
+                "msg": "OK",
+                "data": {
+                    "list": [
+                        {"order_status": 24, "product_id": f"other-{i}"}
+                        for i in range(50)
+                    ]
+                },
+            }
+
+    api = _FullPages()
+    result = _run(store, api, 48)
+    assert result.ok is False
+    assert "page cap" in result.error
+    assert api.price_calls == []
+    assert api.down_calls == []
+
+
+def test_product_detail_failure_skips_card(tmp_path: Path):
+    store = JsonListingStateStore(tmp_path / "state.json")
+    store.upsert(_listed())
+
+    class _BrokenDetail(_Orders):
+        def get_product_detail(self, product_id):
+            raise RuntimeError("network timeout")
+
+    api = _BrokenDetail()
+    result = _run(store, api, 48)
+    assert result.ok is True
+    assert api.price_calls == []
+    assert result.skipped == [
+        {"external_id": "153912665", "reason": "detail_fetch_failed"}
+    ]
+
+
+def test_scan_aging_syncs_wall_drafts(tmp_path: Path):
+    from katao_xianyu.infrastructure.json_listing_drafts import JsonListingDraftsStore
+
+    store = JsonListingStateStore(tmp_path / "state.json")
+    store.upsert(_listed())
+    wall = JsonListingDraftsStore(tmp_path / "drafts.json")
+    wall.upsert(
+        {
+            "item_id": "153912665",
+            "batch": "BAJIAO57",
+            "title": "Test",
+            "content": "desc",
+            "deal_price_yuan": 100.0,
+            "xianyu_price_yuan": 150.0,
+            "image_url": "https://cdn.example.com/153912665.jpg",
+            "crop_path": "state/crops/153912665.jpg",
+            "status": "listed",
+            "goofish_product_id": "pid-1",
+            "listed_at": "2026-12-01T10:00:00+08:00",
+        }
+    )
+    api = _Orders()
+    start = parse_shanghai("2026-12-01T10:00:00+08:00")
+    assert start is not None
+    scanner = ScanAging(api, store, AgingPolicy(), wall_drafts=wall)
+    res1 = scanner.execute(now=start + timedelta(hours=48))
+    assert res1.ok
+    row1 = wall.list_drafts()[0]
+    assert row1["xianyu_price_yuan"] == 135.0
+    assert row1["price_tier"] == 1
+    assert row1["status"] == "listed"
+
+    res2 = scanner.execute(now=start + timedelta(hours=168))
+    assert res2.ok
+    row2 = wall.list_drafts()[0]
+    assert row2["status"] == "down_shelved"
+    assert row2["down_shelved_at"].endswith("+08:00")

@@ -5,12 +5,13 @@ import contextlib
 import io
 import json
 import sys
-from datetime import datetime, timezone
 from typing import Any
 
 from katao_xianyu.application.backfill_listing import (
+    BACKFILL_BATCH,
     BACKFILL_SOURCE,
     BackfillListing,
+    apply_player_hint,
 )
 from katao_xianyu.application.build_draft import BuildDraft
 from katao_xianyu.application.list_wins import ListPendingWins
@@ -21,7 +22,11 @@ from katao_xianyu.application.prepare_listing_image import (
 from katao_xianyu.application.probe_shop import ProbeShop
 from katao_xianyu.application.publish_listing import PublishListing
 from katao_xianyu.application.write_wall_draft import WallDraftWriter
-from katao_xianyu.domain.models import PublishStatus
+from katao_xianyu.domain.aging import format_shanghai
+from katao_xianyu.domain.auction_title_parse import parse_identity_from_auction_title
+from katao_xianyu.domain.listing_copy import goofish_len
+from katao_xianyu.domain.models import PublishStatus, WonCard
+from katao_xianyu.domain.title import build_title
 from katao_xianyu.infrastructure.card_cropper import OpenCvCardCropper
 from katao_xianyu.infrastructure.cardhobby_item_page import CardHobbyItemPageClient
 from katao_xianyu.infrastructure.json_listing_drafts import JsonListingDraftsStore
@@ -36,7 +41,7 @@ def _print_json(data: Any) -> None:
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    return format_shanghai()
 
 
 def _compose(
@@ -62,8 +67,11 @@ def _compose_image_prep(
     *,
     force_crop: bool = False,
     allow_watermark_heavy: bool = False,
+    wins: LiveJsonWinSource | None = None,
+    item_page: CardHobbyItemPageClient | None = None,
 ) -> tuple[LiveJsonWinSource, PrepareListingImage, CardHobbyItemPageClient]:
-    wins, _state, item_page = _compose(settings)
+    if wins is None or item_page is None:
+        wins, _state, item_page = _compose(settings)
     cropper = OpenCvCardCropper(
         settings.crops_dir,
         force=force_crop,
@@ -78,6 +86,22 @@ def _compose_image_prep(
         item_images=item_page,
     )
     return wins, preparer, item_page
+
+
+def _card_from_wall_row(item_id: str, row: dict[str, Any]) -> WonCard:
+    description = str(row.get("auction_title") or row.get("title") or "").strip()
+    identity = apply_player_hint(
+        parse_identity_from_auction_title(description),
+        str(row.get("player") or ""),
+    )
+    return WonCard(
+        external_id=item_id,
+        source_task=str(row.get("batch") or BACKFILL_BATCH),
+        auction_title=description,
+        cost_yuan=float(row.get("deal_price_yuan") or 0.0),
+        image_url="",
+        identity=identity,
+    )
 
 
 def _require_goofish(settings: Settings):
@@ -101,27 +125,36 @@ def _write_wall_after_draft(
     *,
     external_id: str,
     draft,
+    card: WonCard | None = None,
     image_url: str = "",
     crop_path: str = "",
     goofish_product_id: str | None = None,
     listed_at: str | None = None,
     error: str | None = None,
+    publish_status: str | None = None,
 ) -> dict[str, Any]:
-    card = wins.get_win(external_id)
-    if card is None:
+    resolved_card = card if card is not None else wins.get_win(external_id)
+    if resolved_card is None:
         raise KeyError(f"win not found: {external_id}")
     writer = _wall_writer(settings)
     existing = writer.get_existing(external_id)
     row = writer.from_parts(
-        card,
+        resolved_card,
         draft,
         image_url=image_url,
         crop_path=crop_path,
         goofish_product_id=goofish_product_id,
         listed_at=listed_at,
         error=error,
+        publish_status=publish_status,
         existing=existing,
     )
+    if existing and str(existing.get("source") or "") == BACKFILL_SOURCE:
+        row["source"] = BACKFILL_SOURCE
+        if existing.get("auction_title"):
+            row["auction_title"] = existing["auction_title"]
+        if existing.get("player"):
+            row["player"] = existing["player"]
     writer.upsert_row(row)
     return row
 
@@ -173,8 +206,13 @@ def cmd_list_wins(args: argparse.Namespace, settings: Settings) -> int:
 
 def cmd_draft(args: argparse.Namespace, settings: Settings) -> int:
     wins, _state, _item_page = _compose(settings)
-    draft = BuildDraft(wins, settings.pricing).execute(args.id)
-    wall_row = _write_wall_after_draft(settings, wins, external_id=args.id, draft=draft)
+    card = wins.get_win(args.id)
+    if card is None:
+        raise KeyError(f"win not found: {args.id}")
+    draft = BuildDraft(wins, settings.pricing).from_card(card)
+    wall_row = _write_wall_after_draft(
+        settings, wins, external_id=args.id, draft=draft, card=card
+    )
     _print_json(
         {
             "external_id": draft.external_id,
@@ -210,16 +248,21 @@ def cmd_prepare_image(args: argparse.Namespace, settings: Settings) -> int:
         raise SystemExit(
             "IMAGE_OSS_* not configured; prepare-image without --upload still works locally"
         )
+    card = wins.get_win(args.id)
+    if card is None:
+        raise KeyError(f"win not found: {args.id}")
     prepared = preparer.execute(
         args.id,
         require_public_url=require_public,
+        source_url=card.source_image_url.strip() or None,
     )
-    draft = BuildDraft(wins, settings.pricing).execute(args.id)
+    draft = BuildDraft(wins, settings.pricing).from_card(card)
     wall_row = _write_wall_after_draft(
         settings,
         wins,
         external_id=args.id,
         draft=draft,
+        card=card,
         image_url=prepared.public_url or "",
         crop_path=str(prepared.local_path),
     )
@@ -267,9 +310,23 @@ def cmd_sync_wall_drafts(args: argparse.Namespace, settings: Settings) -> int:
         listed_record = state.get(card.external_id)
         product_id = None
         listed_at = None
-        if listed_record and listed_record.goofish_product_id:
-            product_id = listed_record.goofish_product_id
-            listed_at = listed_record.updated_at or _now_iso()
+        pub_status = None
+        if listed_record:
+            if listed_record.current_price_fen > 0:
+                draft = draft.with_overrides(price_fen=listed_record.current_price_fen)
+            if listed_record.goofish_product_id:
+                product_id = listed_record.goofish_product_id
+            if listed_record.status in {
+                PublishStatus.LISTED,
+                PublishStatus.CONFIRMED,
+                PublishStatus.SOLD,
+                PublishStatus.DOWN_SHELVED,
+            }:
+                pub_status = listed_record.status.value
+            if listed_record.listed_at:
+                listed_at = listed_record.listed_at
+            elif listed_record.status == PublishStatus.LISTED:
+                listed_at = listed_record.updated_at or _now_iso()
         row = writer.from_parts(
             card,
             draft,
@@ -277,6 +334,7 @@ def cmd_sync_wall_drafts(args: argparse.Namespace, settings: Settings) -> int:
             crop_path=crop_path,
             goofish_product_id=product_id,
             listed_at=listed_at,
+            publish_status=pub_status,
             existing=existing,
         )
         rows.append(row)
@@ -287,7 +345,23 @@ def cmd_sync_wall_drafts(args: argparse.Namespace, settings: Settings) -> int:
             continue
         if str(existing.get("source") or "") != BACKFILL_SOURCE:
             continue
-        rows.append(existing)
+        merged = dict(existing)
+        listed_record = state.get(item_id)
+        if listed_record:
+            if listed_record.goofish_product_id:
+                merged["goofish_product_id"] = listed_record.goofish_product_id
+            if listed_record.current_price_fen > 0:
+                merged["xianyu_price_yuan"] = listed_record.current_price_fen / 100
+            if listed_record.listed_at:
+                merged["listed_at"] = listed_record.listed_at
+            if listed_record.status in {
+                PublishStatus.LISTED,
+                PublishStatus.CONFIRMED,
+                PublishStatus.SOLD,
+                PublishStatus.DOWN_SHELVED,
+            }:
+                merged["status"] = listed_record.status.value
+        rows.append(merged)
         preserved += 1
     payload = writer.store.replace_all(rows)
     _print_json(
@@ -363,6 +437,7 @@ def cmd_scan_aging(args: argparse.Namespace, settings: Settings) -> int:
     else:
         moment = datetime.now(SHANGHAI)
     state = JsonListingStateStore(settings.listing_state_path)
+    wall_store = JsonListingDraftsStore(settings.listing_drafts_path)
     gateway = _require_goofish(settings)
     dry_run = bool(args.dry_run)
     scanner = ScanAging(
@@ -370,41 +445,80 @@ def cmd_scan_aging(args: argparse.Namespace, settings: Settings) -> int:
         state,
         settings.aging,
         sleep=None if dry_run else (lambda: time.sleep(0.2)),
+        wall_drafts=wall_store,
     )
-    result = scanner.execute(
-        now=moment,
-        dry_run=dry_run,
-        external_id=(args.id or "").strip() or None,
-    )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        result = scanner.execute(
+            now=moment,
+            dry_run=dry_run,
+            external_id=(args.id or "").strip() or None,
+        )
     _print_json(result.to_dict())
     return 0 if result.ok else 1
 
 
 def cmd_create_unpublished(args: argparse.Namespace, settings: Settings) -> int:
     """Create product using cropped public image URL only (never raw CardHobby)."""
-    wins, state, _item_page = _compose(settings)
+    wins, state, item_page = _compose(settings)
     _wins, preparer, _page = _compose_image_prep(
         settings,
         force_crop=args.force_crop,
         allow_watermark_heavy=bool(args.force_crop),
+        wins=wins,
+        item_page=item_page,
     )
+    card = wins.get_win(args.id)
+    source_url: str | None = None
+    backfill_row: dict[str, Any] | None = None
+    if card is None:
+        backfill_row = _wall_writer(settings).get_existing(args.id)
+        if backfill_row is None:
+            raise KeyError(f"win not found: {args.id}")
+        card = _card_from_wall_row(args.id, backfill_row)
+        try:
+            source_url = (item_page.fetch_main_image_url(args.id) or "").strip() or None
+        except Exception as exc:  # noqa: BLE001
+            raise ImagePrepareError(
+                f"no source image for {args.id}; item page fetch failed: {exc}"
+            ) from exc
+    else:
+        source_url = card.source_image_url.strip() or None
+
     # Prepare first so missing OSS fails before Goofish SDK init (SDK prints keys).
-    prepared = preparer.execute(args.id, require_public_url=True)
-    assert prepared.public_url
+    prepared = preparer.execute(args.id, require_public_url=True, source_url=source_url)
+    if not prepared.public_url:
+        raise ImagePrepareError(f"missing public URL after prepare for {args.id}")
     gateway = _require_goofish(settings)
     builder = BuildDraft(wins, settings.pricing)
-    draft = builder.execute(args.id)
+    draft = builder.from_card(card)
+    if backfill_row is not None:
+        if backfill_row.get("title"):
+            draft = draft.with_overrides(title=str(backfill_row["title"]))
+        if backfill_row.get("content"):
+            draft = draft.with_overrides(content=str(backfill_row["content"]))
+        if backfill_row.get("xianyu_price_yuan"):
+            draft = draft.with_overrides(
+                price_fen=int(round(float(backfill_row["xianyu_price_yuan"]) * 100))
+            )
     draft = draft.with_overrides(image_urls=(prepared.public_url,))
-
-    if args.title:
-        draft = draft.with_overrides(title=args.title)
-    if getattr(args, "content", None):
-        draft = draft.with_overrides(content=args.content)
-    if args.price_yuan is not None:
-        draft = draft.with_overrides(price_fen=int(round(args.price_yuan * 100)))
 
     # Wall / production must pass --title-prefix "" ; default keeps [测试] safety prefix.
     prefix = args.title_prefix if args.title_prefix is not None else "[测试]"
+    if args.title:
+        draft = draft.with_overrides(title=args.title)
+    elif prefix and goofish_len(f"{prefix}{draft.title}") > 60:
+        title_budget = max(1, 60 - goofish_len(prefix))
+        draft = draft.with_overrides(
+            title=build_title(card.identity, fallback=card.external_id, max_len=title_budget)
+        )
+    if getattr(args, "content", None):
+        draft = draft.with_overrides(content=args.content)
+    if args.price_yuan is not None:
+        if args.price_yuan <= 0:
+            raise ValueError("price_yuan must be > 0")
+        draft = draft.with_overrides(price_fen=int(round(args.price_yuan * 100)))
+
     publish_now = not bool(getattr(args, "no_publish", False))
     publisher = PublishListing(gateway, state, settings.shop)
     buf = io.StringIO()
@@ -417,7 +531,7 @@ def cmd_create_unpublished(args: argparse.Namespace, settings: Settings) -> int:
         )
 
     listed_at = (
-        _now_iso()
+        result.record.listed_at or _now_iso()
         if result.ok and result.record.status == PublishStatus.LISTED
         else None
     )
@@ -426,11 +540,13 @@ def cmd_create_unpublished(args: argparse.Namespace, settings: Settings) -> int:
         wins,
         external_id=args.id,
         draft=draft,
+        card=card,
         image_url=prepared.public_url,
         crop_path=str(prepared.local_path),
         goofish_product_id=result.record.goofish_product_id or None,
         listed_at=listed_at,
-        error=None if result.ok else (result.record.error or "publish failed"),
+        error=None if result.ok else (result.record.error or result.note or "publish failed"),
+        publish_status=result.record.status.value if result.ok else None,
     )
     # Structured only — never echo SDK raw stdout / token-bearing debug blobs.
     _print_json(

@@ -53,6 +53,30 @@ def test_wall_draft_marks_missing_image():
     assert "image" in row["missing"]
 
 
+def test_wall_draft_no_publish_stays_confirmed():
+    title = "2021 Panini Immaculate 罗德里"
+    card = WonCard(
+        external_id="1",
+        source_task="BAJIAO57-LIVE",
+        auction_title=title,
+        cost_yuan=100,
+        image_url="",
+        identity=parse_identity_from_auction_title(title),
+    )
+    draft = BuildDraft(_Wins(card), PricingConfig(markup_ratio=1.5)).from_card(card)
+    row = WallDraftWriter(JsonListingDraftsStore(Path("unused"))).from_parts(
+        card,
+        draft,
+        image_url="https://cdn.example.com/1.jpg",
+        goofish_product_id="pid-1",
+        listed_at=None,
+        publish_status="confirmed",
+    )
+    assert row["status"] == "confirmed"
+    assert row["goofish_product_id"] == "pid-1"
+    assert row["listed_at"] is None
+
+
 class _Wins:
     def __init__(self, card: WonCard) -> None:
         self._card = card

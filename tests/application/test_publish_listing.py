@@ -24,8 +24,10 @@ class _FakeGoofish:
     def __init__(self, create_response, publish_response=None):
         self.create_response = create_response
         self.publish_response = publish_response or {"code": 0, "msg": "OK", "data": {}}
+        self.edit_price_response = {"code": 0, "msg": "OK", "data": {}}
         self.create_calls = []
         self.publish_calls = []
+        self.edit_price_calls = []
 
     def get_authorize_list(self):
         return {}
@@ -47,6 +49,10 @@ class _FakeGoofish:
             }
         )
         return self.publish_response
+
+    def edit_product_price(self, product_id, *, price, stock=None):
+        self.edit_price_calls.append({"product_id": product_id, "price": price, "stock": stock})
+        return self.edit_price_response
 
 
 def _draft() -> ListingDraft:
@@ -191,3 +197,51 @@ def test_force_still_does_not_create_when_product_exists():
     assert result.reused
     assert gf.create_calls == []
     assert gf.publish_calls == []
+
+
+def test_sold_record_blocks_republish():
+    state = _FakeState()
+    state.upsert(
+        PublishRecord(
+            external_id="1",
+            status=PublishStatus.SOLD,
+            goofish_product_id="pid-sold",
+            price_fen=1000,
+        )
+    )
+    gf = _FakeGoofish({"code": 0, "msg": "OK", "data": {"product_id": "new"}})
+    result = PublishListing(gf, state, _shop()).execute(_draft(), force=True)
+    assert not result.ok
+    assert result.record.status == PublishStatus.SOLD
+    assert gf.create_calls == []
+    assert gf.publish_calls == []
+
+
+def test_down_shelved_relist_resets_aging_and_updates_price():
+    state = _FakeState()
+    state.upsert(
+        PublishRecord(
+            external_id="1",
+            status=PublishStatus.DOWN_SHELVED,
+            goofish_product_id="pid-old",
+            price_fen=800,
+            current_price_fen=800,
+            hammer_fen=800,
+            cost_fen=800,
+            price_tier=3,
+            listed_at="2026-12-01T10:00:00+08:00",
+            down_shelved_at="2026-12-08T10:00:00+08:00",
+        )
+    )
+    gf = _FakeGoofish({"code": 0, "msg": "OK", "data": {"product_id": "new"}})
+    result = PublishListing(gf, state, _shop()).execute(_draft())
+    assert result.ok
+    assert result.reused
+    assert gf.create_calls == []
+    assert gf.edit_price_calls == [{"product_id": "pid-old", "price": 1000, "stock": None}]
+    assert len(gf.publish_calls) == 1
+    assert result.record.status == PublishStatus.LISTED
+    assert result.record.price_tier == 0
+    assert result.record.down_shelved_at == ""
+    assert result.record.listed_at != "2026-12-01T10:00:00+08:00"
+    assert result.record.current_price_fen == 1000

@@ -163,11 +163,11 @@ class LiveJsonWinSource:
             final_price_raw=str(raw.get("final_price") or ""),
         )
 
-    def list_wins(self) -> list[WonCard]:
+    def _scan_raw_wins(self) -> dict[str, tuple[dict[str, Any], str]]:
+        """Read local LIVE summaries without triggering remote item-page HTTP calls."""
         if not self._results_dir.is_dir():
-            return []
-
-        by_id: dict[str, WonCard] = {}
+            return {}
+        by_id: dict[str, tuple[dict[str, Any], str]] = {}
         for summary_path in sorted(self._results_dir.rglob("live-summary.json")):
             parent_name = summary_path.parent.name
             if "LIVE" not in parent_name.upper():
@@ -180,16 +180,30 @@ class LiveJsonWinSource:
             if not isinstance(summary, dict):
                 continue
             for raw in _iter_won_items(summary):
-                card = self._to_won_card(raw, source_task)
-                if card is None:
+                external_id = str(raw.get("id") or "").strip()
+                if not external_id:
+                    continue
+                outcome = raw.get("outcome")
+                if outcome is not None and outcome != "won":
                     continue
                 # Later files (sorted paths) overwrite duplicate ids
-                by_id[card.external_id] = card
+                by_id[external_id] = (raw, source_task)
+        return by_id
 
+    def list_wins(self) -> list[WonCard]:
+        by_id: dict[str, WonCard] = {}
+        for external_id, (raw, source_task) in self._scan_raw_wins().items():
+            card = self._to_won_card(raw, source_task)
+            if card is not None:
+                by_id[external_id] = card
         return sorted(by_id.values(), key=lambda c: (c.source_task, c.external_id))
 
     def get_win(self, external_id: str) -> WonCard | None:
-        for card in self.list_wins():
-            if card.external_id == external_id:
-                return card
-        return None
+        target = str(external_id or "").strip()
+        if not target:
+            return None
+        hit = self._scan_raw_wins().get(target)
+        if hit is None:
+            return None
+        raw, source_task = hit
+        return self._to_won_card(raw, source_task)

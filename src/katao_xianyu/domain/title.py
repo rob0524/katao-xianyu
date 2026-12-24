@@ -6,8 +6,13 @@ from katao_xianyu.domain.listing_copy import render_content, render_title
 from katao_xianyu.domain.models import CardIdentity, WonCard
 
 
-def build_title(identity: CardIdentity, *, fallback: str = "球星卡") -> str:
-    return render_title(identity, fallback=fallback)
+def build_title(
+    identity: CardIdentity,
+    *,
+    fallback: str = "球星卡",
+    max_len: int = 60,
+) -> str:
+    return render_title(identity, fallback=fallback, max_len=max_len)
 
 
 def build_content(card: WonCard) -> str:

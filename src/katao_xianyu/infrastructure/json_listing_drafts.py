@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+from katao_xianyu.infrastructure._file_lock import ReentrantFileLock, atomic_write_json
 
 
 def _now_iso() -> str:
@@ -29,6 +32,12 @@ class JsonListingDraftsStore:
 
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._lock = ReentrantFileLock(path)
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        with self._lock.acquire():
+            yield
 
     def _read(self) -> dict[str, Any]:
         if not self._path.is_file():
@@ -47,12 +56,7 @@ class JsonListingDraftsStore:
         }
 
     def _write(self, payload: dict[str, Any]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-        tmp.replace(self._path)
+        atomic_write_json(self._path, payload, trailing_newline=True)
 
     def list_drafts(self) -> list[dict[str, Any]]:
         return list(self._read()["drafts"])
@@ -61,25 +65,56 @@ class JsonListingDraftsStore:
         item_id = str(draft.get("item_id") or "").strip()
         if not item_id:
             raise ValueError("listing draft missing item_id")
-        payload = self._read()
-        drafts = [d for d in payload["drafts"] if str(d.get("item_id")) != item_id]
-        drafts.append(draft)
-        drafts.sort(key=lambda d: (str(d.get("batch") or ""), str(d.get("item_id") or "")))
-        payload = {
-            "version": 1,
-            "updated_at": _now_iso(),
-            "drafts": drafts,
-        }
-        self._write(payload)
-        return payload
+        with self.exclusive():
+            payload = self._read()
+            drafts = [d for d in payload["drafts"] if str(d.get("item_id")) != item_id]
+            drafts.append(draft)
+            drafts.sort(key=lambda d: (str(d.get("batch") or ""), str(d.get("item_id") or "")))
+            payload = {
+                "version": 1,
+                "updated_at": _now_iso(),
+                "drafts": drafts,
+            }
+            self._write(payload)
+            return payload
+
+    def patch_item(self, item_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        """Update specific fields of an existing wall draft row in place."""
+        target = str(item_id or "").strip()
+        if not target:
+            return None
+        with self.exclusive():
+            payload = self._read()
+            updated_row: dict[str, Any] | None = None
+            drafts: list[dict[str, Any]] = []
+            for row in payload["drafts"]:
+                if str(row.get("item_id")) == target:
+                    merged = dict(row)
+                    merged.update(updates)
+                    updated_row = merged
+                    drafts.append(merged)
+                else:
+                    drafts.append(row)
+            if updated_row is None:
+                return None
+            drafts.sort(key=lambda d: (str(d.get("batch") or ""), str(d.get("item_id") or "")))
+            self._write(
+                {
+                    "version": 1,
+                    "updated_at": _now_iso(),
+                    "drafts": drafts,
+                }
+            )
+            return updated_row
 
     def replace_all(self, drafts: list[dict[str, Any]]) -> dict[str, Any]:
         cleaned = [d for d in drafts if isinstance(d, dict) and d.get("item_id")]
         cleaned.sort(key=lambda d: (str(d.get("batch") or ""), str(d.get("item_id") or "")))
-        payload = {
-            "version": 1,
-            "updated_at": _now_iso(),
-            "drafts": cleaned,
-        }
-        self._write(payload)
-        return payload
+        with self.exclusive():
+            payload = {
+                "version": 1,
+                "updated_at": _now_iso(),
+                "drafts": cleaned,
+            }
+            self._write(payload)
+            return payload

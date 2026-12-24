@@ -5,9 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-SHANGHAI = ZoneInfo("Asia/Shanghai")
+try:
+    SHANGHAI = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:
+    # Asia/Shanghai has been fixed UTC+8 with no DST since 1991.
+    SHANGHAI = timezone(timedelta(hours=8), name="Asia/Shanghai")
 
 # goofish-api 0.0.6 OrderStatus
 ORDER_PENDING_PAYMENT = 11

@@ -1,5 +1,7 @@
 """Crop completeness, edge-graffiti peel, and abnormal-aspect rejection."""
 
+from pathlib import Path
+
 import cv2
 import numpy as np
 import pytest
@@ -11,7 +13,7 @@ from katao_xianyu.infrastructure.card_cropper import (
     load_image_file,
 )
 
-_FIX = __import__("pathlib").Path(__file__).resolve().parent.parent / "fixtures"
+_FIX = Path(__file__).resolve().parent.parent / "fixtures"
 
 
 def _bottom_sat(crop: np.ndarray, frac: float = 0.10) -> float:
@@ -128,3 +130,43 @@ def test_elano_keeps_white_border():
     assert float(left.mean()) > 140
     assert float(right.mean()) > 140
     assert _bottom_sat(crop, 0.12) > 0.12
+
+
+def test_aspect_score_is_symmetric_for_portrait_and_landscape():
+    assert _aspect_score(250, 350) < 1e-9
+    assert _aspect_score(350, 250) < 1e-9
+    # Equal relative deviation (15% wider) yields identical penalty in both orientations.
+    portrait_pen = _aspect_score(250 * 1.15, 350)
+    landscape_pen = _aspect_score(350 * 1.15, 250)
+    assert abs(portrait_pen - landscape_pen) < 1e-9
+    # Slightly loose landscape card (1.25 vs 1.40) stays inside the 0.12 gate.
+    assert _aspect_score(500, 400) < 0.12
+
+
+def test_unicode_crop_cache_path_works(tmp_path: Path, monkeypatch):
+    from katao_xianyu.infrastructure.card_cropper import OpenCvCardCropper
+
+    img = np.full((1000, 800, 3), 22, dtype=np.uint8)
+    cv2.rectangle(img, (150, 80), (650, 780), (240, 240, 240), -1)
+    cv2.rectangle(img, (190, 120), (610, 740), (40, 60, 200), -1)
+    ok, buf = cv2.imencode(".jpg", img)
+    assert ok
+
+    class _Resp:
+        content = buf.tobytes()
+
+        def raise_for_status(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "katao_xianyu.infrastructure.card_cropper.requests.get",
+        lambda *a, **k: _Resp(),
+    )
+    crops_dir = tmp_path / "球星卡裁图"
+    cropper = OpenCvCardCropper(crops_dir, force=True)
+    out = cropper.crop_to_file(source_url="https://example.com/u.jpg", external_id="测试卡1")
+    assert out.is_file()
+    assert out.stat().st_size > 0
+    # Re-crop with existing Unicode cache file also succeeds.
+    out2 = cropper.crop_to_file(source_url="https://example.com/u.jpg", external_id="测试卡1")
+    assert out2 == out
